@@ -1,0 +1,22 @@
+# 来源与适配声明
+
+本项目是 **万能链接解析器（MaiBot 适配版）**，由饰乐（Zhalstar）的 AstrBot 项目适配移植而来。
+
+- 原项目：万能解析器 / `astrbot_plugin_parser`
+- 原作者：饰乐（Zhalstar）
+- 原项目地址：https://github.com/Zhalstar/astrbot_plugin_parser
+- 上游参考版本：v1.6.2
+- 原项目许可证：GNU Affero General Public License v3.0（AGPL-3.0）
+
+本适配版不是原作者发布或背书的官方 MaiBot 版本，与原项目作者不存在隶属或官方合作关系。
+
+## 适配修改
+
+本适配版主要修改包括：
+
+- 将入口、生命周期、消息发送、命令与模型工具迁移到 MaiBot 1.4.x / Plugin SDK 2.x。
+- 增加 MaiBot WebUI 配置定义，配置名称、说明和提示已汉化。
+- 适配 MaiBot 插件清单、依赖自动安装和运行数据目录。
+- 增加 MaiBot 宿主的插件测试与兼容性验证。
+
+原项目的解析器、渲染资源、版权和许可声明继续保留。原项目与本适配版均按 AGPL-3.0 发布；分发或修改时请遵守对应许可证。

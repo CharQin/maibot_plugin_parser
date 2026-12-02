@@ -1,0 +1,286 @@
+"""MaiBot 1.4.x / SDK 2.x entry point.
+
+Adapted from Zhalstar's AstrBot media parser:
+https://github.com/Zhalstar/astrbot_plugin_parser
+This is an unofficial MaiBot port; see NOTICE and README.md for attribution.
+"""
+
+import asyncio
+import base64
+from contextlib import AsyncExitStack
+
+from maibot_sdk import API, Command, HookHandler, MaiBotPlugin, Tool
+from maibot_sdk.types import HookMode, ToolParameterInfo, ToolParamType
+
+from .core.clean import CacheCleaner
+from .core.config import PluginConfig
+from .core.debounce import Debouncer
+from .core.download import Downloader
+from .core.incoming import incoming
+from .core.log import logger
+from .core.parsers import BaseParser
+from .core.render import Renderer
+from .core.sender import MessageSender
+from .core.utils import URL_RE
+from .settings import Settings
+
+
+class ParserRuntime:
+    def __init__(self, cfg, send):
+        self.cfg = cfg
+        self.send = send
+        self.resources = AsyncExitStack()
+        self.tasks = set()
+        self.login_task = None
+        self.parsers = {}
+        self.patterns = []
+        self.debouncer = Debouncer(cfg)
+        self.sender = MessageSender(cfg, Renderer(cfg), send)
+        self.slots = asyncio.Semaphore(3)
+
+    async def start(self):
+        await asyncio.to_thread(Renderer.load_resources)
+        downloader = Downloader(self.cfg)
+        self.resources.push_async_callback(downloader.close)
+        for cls in BaseParser.get_all_subclass():
+            name = cls.platform.name
+            if name not in self.cfg.enabled_platforms:
+                continue
+            parser = self.parsers[name] = cls(self.cfg, downloader)
+            self.resources.push_async_callback(parser.close_session)
+            self.patterns.extend((kw, pat, parser) for kw, pat in cls._key_patterns)
+        # MeTube 是主动启用的 YouTube 替代后端。同长关键词时优先选择它。
+        self.patterns.sort(
+            key=lambda row: (-len(row[0]), row[2].platform.name != "metube")
+        )
+        self.resources.push_async_callback(CacheCleaner(self.cfg).stop)
+        logger.info("已启用解析平台：%s", "、".join(self.parsers) or "无")
+
+    def find(self, text):
+        for key, pattern, parser in self.patterns:
+            if key in text and (match := pattern.search(text)):
+                return parser, key, match
+        return None
+
+    def spawn(self, coro):
+        task = asyncio.create_task(coro)
+        self.tasks.add(task)
+
+        def done(t):
+            self.tasks.discard(t)
+            if not t.cancelled() and (error := t.exception()):
+                logger.warning("后台操作失败：%s", type(error).__name__)
+
+        task.add_done_callback(done)
+        return task
+
+    async def close(self):
+        pending = list(self.tasks)
+        for task in pending:
+            task.cancel()
+        await asyncio.gather(*pending, return_exceptions=True)
+        await self.resources.aclose()
+
+    async def parse_and_send(self, stream, bot_id, found, *, automatic):
+        parser, key, match = found
+        async with self.slots:
+            if not self.cfg.allows(stream):
+                return "当前会话未启用解析"
+            if automatic and self.debouncer.hit_link(stream, match[0]):
+                return "已跳过重复链接"
+            try:
+                result = await parser.parse(key, match)
+                if not self.cfg.allows(stream):
+                    return "当前会话未启用解析"
+                if automatic and self.debouncer.hit_resource(
+                    stream, result.get_resource_id()
+                ):
+                    return "已跳过重复资源"
+                if not result.url:
+                    result.url = next(
+                        (
+                            u[0]
+                            for u in URL_RE.finditer(match.string)
+                            if u.start() <= match.start() < u.end()
+                        ),
+                        None,
+                    )
+                ok = await self.sender.send_result(stream, bot_id, result)
+                return "已发送解析结果" if ok else "未能发送解析结果"
+            except Exception as exc:
+                # 站点异常可能带签名 URL 或凭证，不把原始异常转发到聊天。
+                logger.warning(
+                    "%s 解析或发送失败：%s", parser.platform.name, type(exc).__name__
+                )
+                if automatic and self.cfg.show_download_fail_tip:
+                    await self.send.text(
+                        f"{parser.platform.display_name}解析失败，请检查链接或稍后重试。",
+                        stream,
+                    )
+                return "解析失败，请检查链接、网络或平台登录状态"
+
+
+class MediaParserPlugin(MaiBotPlugin):
+    config_model = Settings
+
+    def __init__(self):
+        super().__init__()
+        self.runtime = None
+        self.lifecycle = asyncio.Lock()
+
+    async def _replace(self, enabled):
+        async with self.lifecycle:
+            old, self.runtime = self.runtime, None
+            if old is not None:
+                await old.close()
+            if not enabled:
+                return
+            rt = ParserRuntime(
+                PluginConfig(self.config, self.ctx.paths.data_dir), self.ctx.send
+            )
+            try:
+                await rt.start()
+            except BaseException:
+                await rt.close()
+                raise
+            self.runtime = rt
+
+    async def on_load(self):
+        await self._replace(self.config.plugin.enabled)
+
+    async def on_unload(self):
+        await self._replace(False)
+
+    async def on_config_update(self, scope, config_data, version):
+        if scope == "self":
+            await self.on_load()
+
+    @HookHandler(
+        "chat.receive.after_process",
+        name="auto_parse",
+        mode=HookMode.OBSERVE,
+        description="识别用户发送的媒体链接与分享卡片，不拦截聊天",
+    )
+    async def auto_parse(self, message=None, **kwargs):
+        rt = self.runtime
+        if (
+            rt
+            and isinstance(message, dict)
+            and rt.cfg.allows(message.get("session_id"))
+        ):
+            msg = incoming(
+                message,
+                require_at=rt.cfg.require_at_in_group,
+                read_reply=rt.cfg.enable_reply_parse,
+            )
+            if msg and (found := rt.find(msg.text)) and len(rt.tasks) < 24:
+                rt.spawn(
+                    rt.parse_and_send(msg.stream, msg.bot_id, found, automatic=True)
+                )
+        return {"action": "continue"}
+
+    @Command(
+        "parser_admin",
+        pattern=r"^/?(?P<operation>开启解析|关闭解析|解析状态|登录[Bb]站|blogin)\s*$",
+        description="管理员：查看会话 ID、开关解析或私聊扫码登录B站",
+    )
+    async def admin(
+        self,
+        stream_id="",
+        platform="",
+        user_id="",
+        group_id="",
+        matched_groups=None,
+        is_local_operator=False,
+        **kwargs,
+    ):
+        rt = self.runtime
+        if not rt or not stream_id:
+            return False, "插件未启用或缺少会话", True
+        op = (matched_groups or {}).get("operation")
+        if not (is_local_operator is True or f"{platform}:{user_id}" in rt.cfg.admins):
+            reply = "没有解析插件的管理权限"
+        elif op == "解析状态":
+            reply = f"当前会话：{stream_id}\n解析：{'开启' if rt.cfg.allows(stream_id) else '关闭'}"
+        elif op in ("开启解析", "关闭解析"):
+            rt.cfg.set_session_enabled(stream_id, op == "开启解析")
+            reply = (
+                "当前会话的解析已关闭"
+                if op == "关闭解析"
+                else (
+                    "当前会话的解析已开启"
+                    if rt.cfg.allows(stream_id)
+                    else "会话开关已开启，但仍受配置中的黑白名单限制"
+                )
+            )
+        elif op in ("登录B站", "登录b站", "blogin"):
+            if group_id:
+                reply = "请私聊使用此命令，不在群内发送登录二维码"
+            elif "bilibili" not in rt.parsers:
+                reply = "B站解析器未启用"
+            elif rt.login_task and not rt.login_task.done():
+                reply = "已在等待扫码，请先完成当前登录"
+            else:
+                rt.login_task = rt.spawn(self._bili_login(rt, stream_id))
+                reply = "正在获取B站登录二维码"
+        else:
+            return False, "未知命令", True
+        await self.ctx.send.text(reply, stream_id)
+        return True, reply, True
+
+    async def _bili_login(self, rt, stream):
+        try:
+            login = rt.parsers["bilibili"].login
+            image = base64.b64encode(await login.login_with_qrcode()).decode("ascii")
+            if not await rt.send.image(image, stream):
+                raise RuntimeError("二维码发送失败")
+            async for tip in login.check_qr_state():
+                await rt.send.text(tip, stream)
+        except Exception as exc:
+            logger.warning("扫码登录失败：%s", type(exc).__name__)
+            await rt.send.text("B站扫码登录失败，请重新发起登录。", stream)
+
+    @Tool(
+        "parse_media_url",
+        timeout_ms=900_000,
+        description="解析用户提供的媒体链接并发送到当前聊天",
+        parameters=[
+            ToolParameterInfo(
+                name="url",
+                param_type=ToolParamType.STRING,
+                description="媒体分享链接或BV号",
+                required=True,
+            )
+        ],
+    )
+    async def parse_media_url(self, url="", stream_id="", **kwargs):
+        rt = self.runtime
+        if not rt or not rt.cfg.allows(stream_id):
+            return {"content": "当前会话未启用解析"}
+        found = rt.find(url) if isinstance(url, str) else None
+        if not found:
+            return {"content": "未匹配到已启用的平台"}
+        if len(rt.tasks) >= 24:
+            return {"content": "解析队列已满，请稍后重试"}
+        return {
+            "content": await rt.spawn(
+                rt.parse_and_send(stream_id, "", found, automatic=False)
+            )
+        }
+
+    @API(
+        "parse_and_send",
+        description="解析并发送到允许的麦麦会话",
+        version="1",
+        public=True,
+        timeout_ms=900_000,
+    )
+    async def parse_and_send_api(self, url: str, stream_id: str):
+        # 跨插件 RPC 不传递 ParseResult（内部包含文件对象和异步任务）。
+        if not self.runtime or not self.runtime.cfg.enable_plugin_api:
+            return {"content": "跨插件解析接口未启用"}
+        return await self.parse_media_url(url=url, stream_id=stream_id)
+
+
+def create_plugin():
+    return MediaParserPlugin()

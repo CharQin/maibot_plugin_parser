@@ -1,0 +1,135 @@
+{
+  "manifest_version": 2,
+  "id": "local.media-parser",
+  "name": "万能链接解析器",
+  "version": "1.0.3",
+  "description": "基于饰乐（Zhalstar）的 AstrBot 原作 astrbot_plugin_parser 适配的 MaiBot 版；支持短视频、图集、音乐与分享卡片解析。",
+  "author": {
+    "name": "饰乐（原作） / MaiBot 本地适配",
+    "url": "https://github.com/Zhalstar"
+  },
+  "license": "AGPL-3.0",
+  "urls": {
+    "repository": "https://github.com/CharQin/maibot_plugin_parser",
+    "homepage": "https://github.com/Zhalstar/astrbot_plugin_parser",
+    "issues": "https://github.com/CharQin/maibot_plugin_parser/issues"
+  },
+  "host_application": {
+    "min_version": "1.4.9",
+    "max_version": "1.4.99"
+  },
+  "sdk": {
+    "min_version": "2.23.0",
+    "max_version": "2.99.99"
+  },
+  "dependencies": [
+    {
+      "type": "python_package",
+      "name": "tqdm",
+      "version_spec": ">=4.67.1,<5.0.0"
+    },
+    {
+      "type": "python_package",
+      "name": "curl_cffi",
+      "version_spec": ">=0.13.0,<1.0.0"
+    },
+    {
+      "type": "python_package",
+      "name": "msgspec",
+      "version_spec": ">=0.20.0,<1.0.0"
+    },
+    {
+      "type": "python_package",
+      "name": "apilmoji",
+      "version_spec": ">=0.3.0,<1.0.0"
+    },
+    {
+      "type": "python_package",
+      "name": "bilibili-api-python",
+      "version_spec": ">=17.4.1,<18.0.0"
+    },
+    {
+      "type": "python_package",
+      "name": "yt-dlp",
+      "version_spec": ">=2025.12.8"
+    },
+    {
+      "type": "python_package",
+      "name": "gallery-dl",
+      "version_spec": ">=1.31.2"
+    },
+    {
+      "type": "python_package",
+      "name": "imageio-ffmpeg",
+      "version_spec": ">=0.6,<1.0.0"
+    },
+    {
+      "type": "python_package",
+      "name": "json5",
+      "version_spec": ">=0.9,<1.0"
+    },
+    {
+      "type": "python_package",
+      "name": "pillow",
+      "version_spec": ">=10"
+    },
+    {
+      "type": "python_package",
+      "name": "aiofiles",
+      "version_spec": ">=23"
+    },
+    {
+      "type": "python_package",
+      "name": "aiohttp",
+      "version_spec": ">=3.9,<4"
+    },
+    {
+      "type": "python_package",
+      "name": "beautifulsoup4",
+      "version_spec": ">=4.12,<5"
+    },
+    {
+      "type": "python_package",
+      "name": "APScheduler",
+      "version_spec": ">=3.10,<4"
+    },
+    {
+      "type": "python_package",
+      "name": "qrcode",
+      "version_spec": ">=7"
+    },
+    {
+      "type": "python_package",
+      "name": "typing-extensions",
+      "version_spec": ">=4.10"
+    },
+    {
+      "type": "python_package",
+      "name": "yarl",
+      "version_spec": ">=1.9"
+    },
+    {
+      "type": "python_package",
+      "name": "tzdata",
+      "version_spec": ">=2024.1"
+    }
+  ],
+  "capabilities": [
+    "send.text",
+    "send.image",
+    "send.hybrid",
+    "send.forward"
+  ],
+  "display": {
+    "icon": {
+      "type": "local",
+      "value": "logo.png"
+    }
+  },
+  "i18n": {
+    "default_locale": "zh-CN",
+    "supported_locales": [
+      "zh-CN"
+    ]
+  }
+}

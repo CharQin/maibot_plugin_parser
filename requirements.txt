@@ -1,0 +1,21 @@
+# MaiBot 1.4.9+ 会读取 _manifest.json 自动安装缺失依赖。
+# 本文件仅用于不支持依赖流水线的旧环境或手动部署。
+tqdm>=4.67.1,<5.0.0
+curl_cffi>=0.13.0,<1.0.0
+msgspec>=0.20.0,<1.0.0
+apilmoji[tqdm]>=0.3.0,<1.0.0
+bilibili-api-python>=17.4.1,<18.0.0
+yt-dlp[default]>=2025.12.8
+gallery-dl>=1.31.2
+imageio-ffmpeg>=0.6,<1.0.0
+json5>=0.9,<1.0
+pillow>=10
+aiofiles>=23
+aiohttp>=3.9,<4
+beautifulsoup4>=4.12,<5
+APScheduler>=3.10,<4
+qrcode>=7
+typing-extensions>=4.10
+yarl>=1.9
+tzdata>=2024.1; sys_platform == "win32"
+# maibot-plugin-sdk 由 MaiBot 宿主提供，插件不得重复安装或替换。
