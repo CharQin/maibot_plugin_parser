@@ -1,4 +1,4 @@
-# debounce.py
+"""Session and resource level debouncing."""
 
 import time
 
@@ -6,43 +6,38 @@ from .config import PluginConfig
 
 
 class Debouncer:
-    """
-    会话级防抖器
-    - 支持 link 防抖
-    - 支持 resource_id 防抖
-    """
+    """会话级防抖器，支持链接和资源指纹。"""
 
     def __init__(self, config: PluginConfig):
         self.cfg = config
         self.interval = self.cfg.debounce_interval
-        self._cache: dict[str, dict[str, float]] = {}  # {session: {key: ts}}
+        self._cache: dict[tuple[str, str], float] = {}
 
     def _hit(self, session: str, key: str) -> bool:
-        # 禁用
         if self.interval <= 0:
             return False
 
-        now = time.time()
-        bucket = self._cache.setdefault(session, {})
-
-        # 1. 清理过期
+        now = time.monotonic()
         expire = now - self.interval
-        for k, ts in list(bucket.items()):
-            if ts < expire:
-                bucket.pop(k, None)
+        # dict 保持插入顺序，从最旧记录开始清理即可，避免无活动会话永久占用内存。
+        while self._cache:
+            old_key = next(iter(self._cache))
+            if self._cache[old_key] >= expire:
+                break
+            self._cache.pop(old_key, None)
 
-        # 2. 命中判断
-        if key in bucket:
+        composite_key = (session, key)
+        if composite_key in self._cache:
             return True
-
-        # 3. 记录
-        bucket[key] = now
+        self._cache[composite_key] = now
         return False
 
     def hit_link(self, session: str, link: str) -> bool:
-        """基于 link 的防抖"""
+        """基于链接的防抖。"""
+
         return self._hit(session, f"link:{link}")
 
     def hit_resource(self, session: str, resource_id: str) -> bool:
-        """基于资源 ID 的防抖"""
+        """基于资源指纹的防抖。"""
+
         return self._hit(session, f"res:{resource_id}")

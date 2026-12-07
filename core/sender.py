@@ -120,14 +120,18 @@ class MessageSender:
                         yield text(caption), 0
 
     async def _deliver(self, stream, bot_id, parts, merge):
+        """发送一组消息，返回 (是否至少成功一项, 是否全部成功)。"""
+
         if merge and self.cfg.adapter_mode == "napcat" and len(parts) > 1:
             nodes = [
                 {"user_id": bot_id or "0", "nickname": "解析器", "segments": [p]}
                 for p in parts
             ]
             if await self.send.forward(nodes, stream, timeout_ms=self.send_timeout_ms):
-                return True
-        # 官方 QQ 不支持合并转发；独立消息也能避免把视频和说明拼成非法消息。
+                return True, True
+        # 官方 QQ 不支持合并转发；逐项发送时即使某项失败也继续尝试后续项。
+        any_sent = False
+        complete = True
         for p in parts:
             if p["type"] == "text":
                 ok = await self.send.text(
@@ -141,9 +145,9 @@ class MessageSender:
                 ok = await self.send.hybrid(
                     [p], stream, timeout_ms=self.send_timeout_ms
                 )
-            if not ok:
-                return False
-        return True
+            any_sent |= bool(ok)
+            complete &= bool(ok)
+        return any_sent, complete
 
     async def send_result(self, stream: str, bot_id: str, result: ParseResult) -> bool:
         groups = result.send_groups or [
@@ -177,17 +181,20 @@ class MessageSender:
                 if parts and (
                     not merge or batch_size + size > INLINE_BYTES or len(parts) >= 40
                 ):
-                    ok = await self._deliver(stream, bot_id, parts, merge)
-                    any_sent |= ok
-                    failed |= not ok
+                    sent, complete = await self._deliver(stream, bot_id, parts, merge)
+                    any_sent |= sent
+                    failed |= not complete
                     parts, batch_size = [], 0
                 parts.append(part)
                 batch_size += size
             if parts:
-                ok = await self._deliver(stream, bot_id, parts, merge)
-                any_sent |= ok
-                failed |= not ok
-        if failed or not any_sent:
+                sent, complete = await self._deliver(stream, bot_id, parts, merge)
+                any_sent |= sent
+                failed |= not complete
+        if failed and any_sent:
+            logger.warning("部分消息发送失败，已跳过整段兜底以避免重复")
+            return True
+        if not any_sent:
             has_media = any(
                 isinstance(
                     content,

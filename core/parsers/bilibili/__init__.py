@@ -7,11 +7,10 @@ from bilibili_api.opus import Opus
 from bilibili_api.video import Video, VideoCodecs, VideoQuality
 from msgspec import convert
 
-from ...log import logger
-
 from ...config import PluginConfig
 from ...data import ImageContent, MediaContent, Platform, SendGroup
 from ...exception import DownloadException, DurationLimitException
+from ...log import logger
 from ..base import (
     BaseParser,
     Downloader,
@@ -466,7 +465,6 @@ class BilibiliParser(BaseParser):
             no_dolby_video=True,
             no_hdr=True,
         )
-        dash_data = download_url_data.get("dash") or {}
         if not streams:
             raise DownloadException("未找到可下载的视频流（可能是所选编码无对应流）")
         video_stream = streams[0]

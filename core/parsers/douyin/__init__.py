@@ -1,7 +1,7 @@
 import re
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, ClassVar
-from urllib.parse import urlparse
+from urllib.parse import urljoin, urlparse
 
 import msgspec
 from aiohttp import ClientError
@@ -187,7 +187,8 @@ class DouyinParser(BaseParser):
             # 只有在状态码是重定向状态码时才获取 Location
             redirect_url = url
             if resp.status in (301, 302, 303, 307, 308):
-                redirect_url = resp.headers.get("Location", url)
+                location = resp.headers.get("Location")
+                redirect_url = urljoin(url, location) if location else url
                 logger.debug(f"[抖音] 重定向到: {redirect_url}")
 
         if redirect_url == url:

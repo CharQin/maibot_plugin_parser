@@ -2,13 +2,14 @@ import re
 from random import choice
 from time import time
 from typing import Any, ClassVar
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, urljoin, urlparse
 
 from aiohttp import ClientError
 
 from ..config import PluginConfig
 from ..data import MediaContent
 from ..download import Downloader
+from ..log import logger
 from .base import BaseParser, ParseException, Platform, handle
 
 
@@ -93,12 +94,14 @@ class ShipinhaoParser(BaseParser):
                     "AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148 MicroMessenger/8.0.40"
                 )
             }
-            async with self.session.get(url, headers=headers, allow_redirects=False) as resp:
+            async with self.session.get(
+                url, headers=headers, allow_redirects=False
+            ) as resp:
                 loc = resp.headers.get("Location")
                 if loc:
-                    return loc
-        except Exception:
-            pass
+                    return urljoin(url, loc)
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("视频号短链解析失败，回退原链接：%s", type(exc).__name__)
         return url
 
     # ---------------- Step 1: 元宝换取 token + eid ----------------

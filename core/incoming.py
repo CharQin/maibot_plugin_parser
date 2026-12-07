@@ -3,7 +3,9 @@
 import re
 from dataclasses import dataclass
 
-from .utils import extract_json_url
+from .utils import extract_json_url, first_url
+
+_MEDIA_REF_RE = re.compile(r"(?:^|\s)(?:BV[0-9A-Za-z]{10}|av\d{1,12})(?:\s|$)", re.I)
 
 
 @dataclass(frozen=True)
@@ -63,7 +65,13 @@ def incoming(message: dict, *, require_at: bool, read_reply: bool) -> Incoming |
             or ""
         )
     if quoted and isinstance(quoted, str):
-        text = extract_json_url(quoted) or quoted
+        quoted = quoted.strip()
+        quoted_url = extract_json_url(quoted) or first_url(quoted)
+        current_has_media = bool(first_url(text) or _MEDIA_REF_RE.search(text))
+        if quoted_url and not current_has_media:
+            text = quoted_url
+        elif not text and quoted:
+            text = quoted
     text = text.strip()
     if not text:
         return None

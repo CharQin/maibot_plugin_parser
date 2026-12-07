@@ -84,7 +84,13 @@ class Downloader:
         def finished(t: Task) -> None:
             self._tasks.discard(t)
             if not t.cancelled():
-                t.exception()  # Covers/avatars are not always consumed; awaiting still raises.
+                exc = t.exception()
+                if exc is not None:
+                    logger.debug(
+                        "后台下载任务失败：task=%s error=%s",
+                        t.get_name(),
+                        type(exc).__name__,
+                    )
 
         task.add_done_callback(finished)
         return task
@@ -110,9 +116,11 @@ class Downloader:
             file_name = generate_file_name(url)
         file_path = self.cfg.cache_dir / Path(file_name).name
         partial = file_path.with_name(f".{uuid4().hex}.part")
-        # 如果文件存在，则直接返回
-        if file_path.exists():
-            return file_path
+        # 完整文件才可复用；空文件通常是旧版本异常退出留下的损坏缓存。
+        if file_path.is_file():
+            if file_path.stat().st_size > 0:
+                return file_path
+            await safe_unlink(file_path)
         headers = headers or self.default_headers
         retries = self.cfg.download_retry_times
         for attempt in range(retries + 1):
@@ -356,8 +364,9 @@ class Downloader:
             raise DurationLimitException
 
         video_path = self.cfg.cache_dir / generate_file_name(url, ".mp4")
-        if video_path.exists():
+        if video_path.is_file() and video_path.stat().st_size > 0:
             return video_path
+        await safe_unlink(video_path)
 
         opts = {
             "outtmpl": str(video_path),
@@ -379,7 +388,10 @@ class Downloader:
 
         with yt_dlp.YoutubeDL(opts) as ydl:  # type: ignore
             await to_thread(ydl.download, [url])
-        return video_path
+        if video_path.is_file() and video_path.stat().st_size > 0:
+            return video_path
+        await safe_unlink(video_path)
+        raise DownloadException("yt-dlp 视频下载失败")
 
     @auto_task
     async def ytdlp_download_video_relaxed(
@@ -394,8 +406,9 @@ class Downloader:
     ) -> Path:
         file_stem = generate_file_name(url)
         video_path = self.cfg.cache_dir / f"{file_stem}.mp4"
-        if video_path.exists():
+        if video_path.is_file() and video_path.stat().st_size > 0:
             return video_path
+        await safe_unlink(video_path)
 
         opts = {
             "outtmpl": str(self.cfg.cache_dir / file_stem) + ".%(ext)s",
@@ -419,10 +432,15 @@ class Downloader:
 
         with yt_dlp.YoutubeDL(opts) as ydl:  # type: ignore
             await to_thread(ydl.download, [url])
-        if video_path.exists():
+        if video_path.is_file() and video_path.stat().st_size > 0:
             return video_path
+        await safe_unlink(video_path)
 
-        candidates = sorted(self.cfg.cache_dir.glob(f"{file_stem}*.mp4"))
+        candidates = sorted(
+            path
+            for path in self.cfg.cache_dir.glob(f"{file_stem}*.mp4")
+            if path.is_file() and path.stat().st_size > 0
+        )
         if candidates:
             return candidates[0]
         raise DownloadException("yt-dlp 视频下载失败")
@@ -439,8 +457,9 @@ class Downloader:
     ) -> Path:
         file_name = generate_file_name(url)
         audio_path = self.cfg.cache_dir / f"{file_name}.flac"
-        if audio_path.exists():
+        if audio_path.is_file() and audio_path.stat().st_size > 0:
             return audio_path
+        await safe_unlink(audio_path)
 
         opts = {
             "outtmpl": str(self.cfg.cache_dir / file_name) + ".%(ext)s",
@@ -462,4 +481,7 @@ class Downloader:
 
         with yt_dlp.YoutubeDL(opts) as ydl:  # type: ignore
             await to_thread(ydl.download, [url])
-        return audio_path
+        if audio_path.is_file() and audio_path.stat().st_size > 0:
+            return audio_path
+        await safe_unlink(audio_path)
+        raise DownloadException("yt-dlp 音频下载失败")

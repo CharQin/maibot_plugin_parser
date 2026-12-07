@@ -8,6 +8,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Any, TypeVar
 from urllib.parse import unquote, urlparse
+from uuid import uuid4
 
 from .log import logger
 
@@ -41,9 +42,7 @@ def get_ffmpeg_executable() -> str:
         ) from exc
 
 
-_AUDIO_STREAM_RE = re.compile(
-    r"Audio:\s*([^,\s]+)(?:\s*\(([^)]+)\))?", re.IGNORECASE
-)
+_AUDIO_STREAM_RE = re.compile(r"Audio:\s*([^,\s]+)(?:\s*\(([^)]+)\))?", re.IGNORECASE)
 
 
 async def _probe_audio_profile(path: Path) -> str:
@@ -131,7 +130,9 @@ async def exec_ffmpeg_cmd(cmd: list[str]) -> None:
         _, stderr = await process.communicate()
         return_code = process.returncode
     except FileNotFoundError:
-        raise RuntimeError("ffmpeg 不可用：系统 PATH 与 imageio-ffmpeg 均未提供可执行文件")
+        raise RuntimeError(
+            "ffmpeg 不可用：系统 PATH 与 imageio-ffmpeg 均未提供可执行文件"
+        )
 
     if return_code != 0:
         error_msg = stderr.decode().strip()
@@ -144,20 +145,13 @@ async def merge_av(
     a_path: Path,
     output_path: Path,
 ) -> None:
-    """合并视频和音频
+    """原子地合并视频和音频，失败时不留下可被误复用的半成品。"""
 
-    Args:
-        v_path (Path): 视频文件路径
-        a_path (Path): 音频文件路径
-        output_path (Path): 输出文件路径
-    """
     target_path = output_path
-    if output_path in (v_path, a_path):
-        output_path = output_path.with_name(
-            f"{output_path.stem}_merged{output_path.suffix}"
-        )
+    temp_path = output_path.with_name(
+        f".{output_path.stem}.{uuid4().hex}.merge{output_path.suffix}"
+    )
     logger.info(f"Merging {v_path.name} and {a_path.name} to {output_path.name}")
-
     cmd = [
         "ffmpeg",
         "-y",
@@ -171,17 +165,21 @@ async def merge_av(
         "0:v:0",
         "-map",
         "1:a:0",
-        str(output_path),
+        str(temp_path),
     ]
 
-    await exec_ffmpeg_cmd(cmd)
-    if output_path != target_path:
-        await safe_unlink(target_path)
-        await asyncio.to_thread(output_path.replace, target_path)
-        output_path = target_path
-    cleanup = [p for p in (v_path, a_path) if p != output_path]
-    await asyncio.gather(*(safe_unlink(p) for p in cleanup))
-    logger.info(f"Merged {output_path.name}, {fmt_size(output_path)}")
+    try:
+        await exec_ffmpeg_cmd(cmd)
+        if not temp_path.is_file() or temp_path.stat().st_size <= 0:
+            raise RuntimeError("ffmpeg 未生成有效的合并文件")
+        await asyncio.to_thread(temp_path.replace, target_path)
+    except Exception:
+        await safe_unlink(temp_path)
+        raise
+
+    cleanup = [path for path in (v_path, a_path) if path != target_path]
+    await asyncio.gather(*(safe_unlink(path) for path in cleanup))
+    logger.info(f"Merged {target_path.name}, {fmt_size(target_path)}")
 
 
 async def merge_av_h264(
@@ -256,7 +254,11 @@ async def encode_video_to_h264(video_path: Path) -> Path:
         "23",
         str(output_path),
     ]
-    await exec_ffmpeg_cmd(cmd)
+    try:
+        await exec_ffmpeg_cmd(cmd)
+    except Exception:
+        await safe_unlink(output_path)
+        raise
     logger.info(f"视频重新编码为 H.264 成功: {output_path}, {fmt_size(output_path)}")
     await safe_unlink(video_path)
     return output_path
@@ -295,10 +297,12 @@ async def transcode_video_audio_to_lc(path: Path) -> Path:
         )
         _, err = await proc.communicate()
     except Exception as e:
+        await safe_unlink(out_path)
         logger.warning(f"[视频] ffmpeg 调用异常，跳过转码: {e}")
         return path
 
     if proc.returncode != 0 or not out_path.exists():
+        await safe_unlink(out_path)
         logger.warning(
             f"[视频] 音频转码失败(profile={profile})，改用原文件: "
             f"{(err or b'')[:200]!r}"
@@ -341,7 +345,27 @@ def generate_file_name(url: str, default_suffix: str = "") -> str:
     return file_name
 
 
-URL_RE = re.compile(r"https?://[^\s\"'<>\\]+")
+URL_RE = re.compile(r"https?://[^\s\"'<>\\，。！？；：、）】》」』]+")
+_URL_TRAILING = ".,;:!?，。！？；：、】》」』"
+
+
+def trim_url(value: str) -> str:
+    """去掉句子标点，但保留 URL 内成对出现的括号。"""
+
+    value = value.rstrip(_URL_TRAILING)
+    for opening, closing in (("(", ")"), ("[", "]"), ("{", "}")):
+        while value.endswith(closing) and value.count(closing) > value.count(opening):
+            value = value[:-1]
+    return value
+
+
+def first_url(value: str) -> str | None:
+    """返回文本中的第一个规范化 URL。"""
+
+    if not isinstance(value, str):
+        return None
+    match = URL_RE.search(value)
+    return trim_url(match.group(0)) if match else None
 
 
 def _iter_json_string_values(obj: Any):
@@ -404,13 +428,15 @@ def extract_json_url(data: dict | str) -> str | None:
             continue
         match = URL_RE.search(_clean_embedded_url(value))
         if match:
-            return match.group(0)
+            return trim_url(match.group(0))
 
     # 部分 OneBot/QQ 卡片会把真实 URL 藏在更深层字段中。
     candidates: list[str] = []
     for value in _iter_json_string_values(data):
         cleaned = _clean_embedded_url(value)
-        candidates.extend(match.group(0) for match in URL_RE.finditer(cleaned))
+        candidates.extend(
+            trim_url(match.group(0)) for match in URL_RE.finditer(cleaned)
+        )
 
     if not candidates:
         return None

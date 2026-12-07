@@ -6,6 +6,7 @@ from collections.abc import Callable, Coroutine
 from pathlib import Path
 from re import Match, Pattern, compile
 from typing import TYPE_CHECKING, Any, ClassVar, TypeVar, cast
+from urllib.parse import urljoin
 
 from aiohttp import ClientError, ClientSession, ClientTimeout
 from typing_extensions import Unpack
@@ -189,7 +190,8 @@ class BaseParser:
                 ) as resp:
                     if resp.status >= 400:
                         raise ClientError(f"redirect check {resp.status} {resp.reason}")
-                    return resp.headers.get("Location", url)
+                    location = resp.headers.get("Location")
+                    return urljoin(url, location) if location else url
             except (ClientError, TimeoutError):
                 if attempt < retries:
                     await sleep(1 + attempt)

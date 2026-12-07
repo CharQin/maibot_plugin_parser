@@ -2,7 +2,7 @@
   "manifest_version": 2,
   "id": "local.media-parser",
   "name": "万能链接解析器",
-  "version": "1.0.4",
+  "version": "1.0.5",
   "description": "基于饰乐（Zhalstar）的 AstrBot 原作 astrbot_plugin_parser 适配的 MaiBot 版；支持短视频、图集、音乐与分享卡片解析。",
   "author": {
     "name": "饰乐（原作） / MaiBot 本地适配",

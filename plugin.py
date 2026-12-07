@@ -98,6 +98,7 @@ class ParserRuntime:
                 return "已由其他机器人处理"
             if automatic and self.debouncer.hit_link(stream, match[0]):
                 return "已跳过重复链接"
+            result = None
             try:
                 result = await parser.parse(key, match)
                 if not self.cfg.allows(stream):
@@ -123,10 +124,13 @@ class ParserRuntime:
                     "%s 解析或发送失败：%s", parser.platform.name, type(exc).__name__
                 )
                 if automatic and self.cfg.show_download_fail_tip:
-                    await self.send.text(
-                        f"{parser.platform.display_name}解析失败，请检查链接或稍后重试。",
-                        stream,
-                    )
+                    if result is None:
+                        await self.send.text(
+                            f"{parser.platform.display_name}解析失败，请检查链接或稍后重试。",
+                            stream,
+                        )
+                    else:
+                        logger.warning("解析结果发送异常，已跳过重复失败提示")
                 return "解析失败，请检查链接、网络或平台登录状态"
 
 
@@ -229,7 +233,19 @@ class MediaParserPlugin(MaiBotPlugin):
         if not (is_local_operator is True or f"{platform}:{user_id}" in rt.cfg.admins):
             reply = "没有解析插件的管理权限"
         elif op == "解析状态":
-            reply = f"当前会话：{stream_id}\n解析：{'开启' if rt.cfg.allows(stream_id) else '关闭'}"
+            mode = {
+                "napcat": "NapCat",
+                "qq_official": "QQ 官方",
+                "basic": "基础模式",
+            }.get(rt.cfg.adapter_mode, rt.cfg.adapter_mode)
+            reply = (
+                f"当前会话：{stream_id}\n"
+                f"解析：{'开启' if rt.cfg.allows(stream_id) else '关闭'}\n"
+                f"适配器：{mode}\n"
+                f"已启用平台：{len(rt.parsers)} 个\n"
+                f"贴表情仲裁：{'开启' if rt.cfg.enable_emoji_reaction else '关闭'}\n"
+                f"媒体发送超时：{rt.cfg.send_timeout} 秒"
+            )
         elif op in ("开启解析", "关闭解析"):
             rt.cfg.set_session_enabled(stream_id, op == "开启解析")
             reply = (

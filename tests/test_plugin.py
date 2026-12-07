@@ -3,10 +3,12 @@
 import asyncio
 import base64
 import importlib.util
+import os
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 from aiohttp import web
@@ -22,6 +24,8 @@ spec = importlib.util.spec_from_file_location(
 plugin = importlib.util.module_from_spec(spec)
 sys.modules[spec.name] = plugin
 spec.loader.exec_module(plugin)
+from parser_under_test.core.clean import CacheCleaner
+from parser_under_test.core.config import PluginConfig
 from parser_under_test.core.data import (
     ParseResult,
     Platform,
@@ -29,9 +33,11 @@ from parser_under_test.core.data import (
     TextContent,
     VideoContent,
 )
+from parser_under_test.core.debounce import Debouncer
 from parser_under_test.core.exception import DownloadLimitException
 from parser_under_test.core.incoming import incoming
 from parser_under_test.core.reaction import EmojiLikeArbiter, ReactionContext
+from parser_under_test.core.utils import first_url
 
 
 def message(*segments, stream="group-session", group=True):
@@ -85,6 +91,7 @@ class IncomingTests(unittest.TestCase):
             incoming(msg, require_at=False, read_reply=False).text,
             "https://b23.tv/example",
         )
+        msg = message(part("reply", {"target_message_content": "BV1xx411c7mD"}))
         self.assertEqual(
             incoming(msg, require_at=False, read_reply=True).text, "BV1xx411c7mD"
         )
@@ -93,6 +100,90 @@ class IncomingTests(unittest.TestCase):
             incoming(msg, require_at=False, read_reply=False).text,
             "https://b23.tv/example",
         )
+
+    def test_current_link_wins_over_quoted_text(self):
+        msg = message(
+            part("text", "看 https://b23.tv/current。后面"),
+            part(
+                "reply",
+                {"target_message_content": "旧链接 https://b23.tv/old"},
+            ),
+        )
+        captured = incoming(msg, require_at=False, read_reply=True)
+        self.assertEqual(first_url(captured.text), "https://b23.tv/current")
+        self.assertNotIn("old", captured.text)
+
+    def test_url_trailing_chinese_punctuation_is_removed(self):
+        self.assertEqual(
+            first_url("看 https://b23.tv/example。后面还有字"),
+            "https://b23.tv/example",
+        )
+        self.assertEqual(
+            first_url("https://example.com/a_(b)。"),
+            "https://example.com/a_(b)",
+        )
+
+
+class UtilityTests(unittest.TestCase):
+    def test_debouncer_prunes_other_expired_sessions(self):
+        debouncer = Debouncer(SimpleNamespace(debounce_interval=1))
+        with patch(
+            "parser_under_test.core.debounce.time.monotonic",
+            side_effect=[100.0, 100.5, 102.0],
+        ):
+            self.assertFalse(debouncer.hit_link("s1", "a"))
+            self.assertFalse(debouncer.hit_link("s2", "b"))
+            self.assertFalse(debouncer.hit_link("s1", "a"))
+        self.assertEqual(len(debouncer._cache), 1)
+
+    def test_corrupt_state_and_invalid_timezone_fall_back(self):
+        class FakeGeneral:
+            timezone = "Invalid/Timezone"
+
+            def model_dump(self):
+                return {
+                    "proxy": "",
+                    "timezone": "Invalid/Timezone",
+                    "source_max_minute": 15,
+                    "source_max_size": 90,
+                    "cache_retention_hours": 24,
+                }
+
+        class FakeSettings:
+            general = FakeGeneral()
+
+            def model_dump(self, exclude=None):
+                del exclude
+                return {}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "disabled_sessions.json").write_text("{broken", encoding="utf-8")
+            cfg = PluginConfig(FakeSettings(), root)
+            self.assertEqual(cfg.disabled, set())
+            self.assertEqual(cfg.timezone.key, "Asia/Shanghai")
+            cfg.set_session_enabled("session-1", False)
+            self.assertEqual(
+                (root / "disabled_sessions.json").read_text(encoding="utf-8"),
+                '["session-1"]',
+            )
+
+    def test_cache_cleaner_keeps_recent_files(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            old = root / "old.mp4"
+            recent = root / "recent.mp4"
+            old.write_bytes(b"old")
+            recent.write_bytes(b"new")
+            os.utime(old, (1, 1))
+            cleaner = object.__new__(CacheCleaner)
+            cleaner.cfg = SimpleNamespace(
+                cache_dir=root,
+                cache_retention_hours=1,
+            )
+            self.assertEqual(cleaner._clean_expired_files(), 1)
+            self.assertFalse(old.exists())
+            self.assertTrue(recent.exists())
 
 
 class ReactionTests(unittest.IsolatedAsyncioTestCase):
@@ -204,9 +295,30 @@ class SdkIntegrationTests(unittest.IsolatedAsyncioTestCase):
             self.conf[key]["enable"] = True
         await self.reload()
         self.assertEqual(len(self.p.runtime.parsers), 18)
-        self.assertEqual(
-            self.p.runtime.find("https://youtu.be/abc")[0].platform.name, "metube"
-        )
+        routes = {
+            "https://www.acfun.cn/v/ac12345": "acfun",
+            "https://icp.red/Abc123": "allcpp",
+            "https://www.bilibili.com/video/BV1xx411c7mD": "bilibili",
+            "https://v.douyin.com/AbC123/": "douyin",
+            "https://www.instagram.com/p/AbC123/": "instagram",
+            "https://v.kuaishou.com/AbC123": "kuaishou",
+            "https://youtu.be/abcdefghijk": "metube",
+            "https://music.163.com/#/song?id=123456": "ncm",
+            "https://bbs.nga.cn/read.php?tid=123456": "nga",
+            "https://h5.qzone.qq.com/ugc/share/?url=example": "qzone",
+            "https://weixin.qq.com/sph/AbC123": "shipinhao",
+            "https://www.tiktok.com/@user/video/123456789": "tiktok",
+            "https://x.com/user/status/123456789": "twitter",
+            "https://m.weibo.cn/status/AbC123": "weibo",
+            "https://www.xiaohongshu.com/explore/abc123?xsec_token=xyz": "xhs",
+            "https://www.xiaoheihe.cn/app/bbs/link/abc123": "xiaoheihe",
+            "https://www.zhihu.com/question/123456": "zhihu",
+        }
+        for url, platform in routes.items():
+            with self.subTest(url=url):
+                found = self.p.runtime.find(url)
+                self.assertIsNotNone(found)
+                self.assertEqual(found[0].platform.name, platform)
 
     async def test_admin_scope_and_persistence(self):
         async def command(op, user="10", platform="qq", group_id="123"):
@@ -228,6 +340,9 @@ class SdkIntegrationTests(unittest.IsolatedAsyncioTestCase):
         await self.reload()
         await command("开启解析")
         self.assertFalse(self.p.runtime.cfg.allows("s"))
+        await command("解析状态")
+        self.assertIn("贴表情仲裁", self.calls[-1][1]["text"])
+        self.assertIn("媒体发送超时", self.calls[-1][1]["text"])
         await command("登录B站")
         self.assertIn("私聊", self.calls[-1][1]["text"])
         self.assertIsNone(self.p.runtime.login_task)
@@ -276,6 +391,29 @@ class SdkIntegrationTests(unittest.IsolatedAsyncioTestCase):
                 ],
                 "未匹配到已启用的平台",
             )
+
+    async def test_partial_send_failure_continues_without_fallback(self):
+        rt = self.p.runtime
+        result = ParseResult(
+            platform=Platform("bilibili", "B站"),
+            title="两项文本",
+            text="正文",
+            url="https://bilibili.com/BV1partial",
+            send_groups=[
+                SendGroup(
+                    contents=[TextContent("第一项"), TextContent("第二项")],
+                    force_merge=False,
+                    render_card=False,
+                )
+            ],
+        )
+        with patch.object(
+            rt.send,
+            "text",
+            AsyncMock(side_effect=[False, True]),
+        ) as send_text:
+            self.assertTrue(await rt.sender.send_result("s", "99", result))
+        self.assertEqual(send_text.await_count, 2)
 
     async def test_media_send_failure_does_not_emit_url_fallback(self):
         rt = self.p.runtime
@@ -376,6 +514,25 @@ class SdkIntegrationTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(p, "parse", AsyncMock(return_value=p.result(title="仅文本"))):
             self.assertIn("已发送", (await api("BV1xx411c7mD", "allowed"))["content"])
             self.assertEqual(self.calls[-1][1]["stream_id"], "allowed")
+
+    async def test_relative_redirect_is_resolved(self):
+        async def handle(request):
+            return web.Response(status=302, headers={"Location": "/final"})
+
+        app = web.Application()
+        app.router.add_get("/start", handle)
+
+        async def final(request):
+            return web.Response(text="ok")
+
+        app.router.add_get("/final", final)
+        async with TestServer(app) as server:
+            parser = self.p.runtime.parsers["bilibili"]
+            source = str(server.make_url("/start"))
+            self.assertEqual(
+                await parser.get_redirect_url(source),
+                str(server.make_url("/final")),
+            )
 
     async def test_bundled_ffmpeg_dependency(self):
         from parser_under_test.core.utils import get_ffmpeg_executable

@@ -40,7 +40,7 @@ class PluginSection(PluginConfigBase):
         json_schema_extra=ui("启用插件"),
     )
     config_version: str = Field(
-        default="1.0.1",
+        default="1.0.2",
         description="由插件自动维护，请勿手动修改。",
         json_schema_extra=ui("配置版本", hidden=True),
     )
@@ -171,6 +171,15 @@ class General(PluginConfigBase):
         json_schema_extra=ui(
             "媒体发送超时（秒）",
             hint="大视频上传可能超过 30 秒；缩短此值会增加误判失败和重复消息的风险。",
+        ),
+        gt=0,
+    )
+    cache_retention_hours: int = Field(
+        default=24,
+        description="自动清理时仅删除超过该时长未修改的缓存文件，单位为小时。",
+        json_schema_extra=ui(
+            "缓存保留时长（小时）",
+            hint="保留较新文件和正在写入的媒体，避免定时清理破坏正在发送的任务。",
         ),
         gt=0,
     )

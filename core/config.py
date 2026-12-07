@@ -2,10 +2,12 @@
 
 import json
 from pathlib import Path
+from threading import Lock
 from types import SimpleNamespace
-from zoneinfo import ZoneInfo
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from ..settings import Settings
+from .log import logger
 
 
 class ParserItem(SimpleNamespace):
@@ -23,7 +25,14 @@ class PluginConfig:
     def __init__(self, settings: Settings, data_dir: Path):
         self.__dict__.update(settings.general.model_dump())
         self.proxy = self.proxy or None
-        self.timezone = ZoneInfo(settings.general.timezone)
+        try:
+            self.timezone = ZoneInfo(settings.general.timezone)
+        except (ValueError, ZoneInfoNotFoundError):
+            logger.warning(
+                "无效时区 %s，已回退到 Asia/Shanghai",
+                settings.general.timezone,
+            )
+            self.timezone = ZoneInfo("Asia/Shanghai")
         self.max_duration = self.source_max_minute * 60
         self.max_size = self.source_max_size * 1024 * 1024
         self.data_dir = Path(data_dir)
@@ -37,11 +46,8 @@ class PluginConfig:
         )
         self.enabled_platforms = {k for k, v in platforms.items() if v["enable"]}
         self.state_file = self.data_dir / "disabled_sessions.json"
-        self.disabled = (
-            set(json.loads(self.state_file.read_text(encoding="utf-8")))
-            if self.state_file.exists()
-            else set()
-        )
+        self._state_lock = Lock()
+        self.disabled = self._load_disabled_sessions()
 
     def allows(self, stream: str) -> bool:
         return bool(
@@ -51,11 +57,25 @@ class PluginConfig:
             and (not self.whitelist or stream in self.whitelist)
         )
 
+    def _load_disabled_sessions(self) -> set[str]:
+        if not self.state_file.exists():
+            return set()
+        try:
+            raw = json.loads(self.state_file.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            logger.warning("会话开关状态文件损坏，已重置：%s", type(exc).__name__)
+            return set()
+        if not isinstance(raw, list):
+            logger.warning("会话开关状态文件格式错误，已重置")
+            return set()
+        return {item for item in raw if isinstance(item, str) and item}
+
     def set_session_enabled(self, stream: str, enabled: bool) -> None:
-        updated = self.disabled - {stream} if enabled else self.disabled | {stream}
-        tmp = self.state_file.with_suffix(".tmp")
-        tmp.write_text(
-            json.dumps(sorted(updated), ensure_ascii=False), encoding="utf-8"
-        )
-        tmp.replace(self.state_file)
-        self.disabled = updated
+        with self._state_lock:
+            updated = self.disabled - {stream} if enabled else self.disabled | {stream}
+            tmp = self.state_file.with_suffix(".tmp")
+            tmp.write_text(
+                json.dumps(sorted(updated), ensure_ascii=False), encoding="utf-8"
+            )
+            tmp.replace(self.state_file)
+            self.disabled = updated
