@@ -19,6 +19,7 @@ from .core.download import Downloader
 from .core.incoming import incoming
 from .core.log import logger
 from .core.parsers import BaseParser
+from .core.reaction import EmojiLikeArbiter, ReactionContext
 from .core.render import Renderer
 from .core.sender import MessageSender
 from .core.utils import URL_RE
@@ -26,9 +27,10 @@ from .settings import Settings
 
 
 class ParserRuntime:
-    def __init__(self, cfg, send):
+    def __init__(self, cfg, send, api):
         self.cfg = cfg
         self.send = send
+        self.reaction = EmojiLikeArbiter(api)
         self.resources = AsyncExitStack()
         self.tasks = set()
         self.login_task = None
@@ -81,11 +83,19 @@ class ParserRuntime:
         await asyncio.gather(*pending, return_exceptions=True)
         await self.resources.aclose()
 
-    async def parse_and_send(self, stream, bot_id, found, *, automatic):
+    async def parse_and_send(self, stream, bot_id, found, *, automatic, reaction=None):
         parser, key, match = found
         async with self.slots:
             if not self.cfg.allows(stream):
                 return "当前会话未启用解析"
+            if (
+                automatic
+                and reaction is not None
+                and self.cfg.enable_emoji_reaction
+                and self.cfg.adapter_mode == "napcat"
+                and not await self.reaction.compete(reaction)
+            ):
+                return "已由其他机器人处理"
             if automatic and self.debouncer.hit_link(stream, match[0]):
                 return "已跳过重复链接"
             try:
@@ -136,7 +146,9 @@ class MediaParserPlugin(MaiBotPlugin):
             if not enabled:
                 return
             rt = ParserRuntime(
-                PluginConfig(self.config, self.ctx.paths.data_dir), self.ctx.send
+                PluginConfig(self.config, self.ctx.paths.data_dir),
+                self.ctx.send,
+                self.ctx.api.call,
             )
             try:
                 await rt.start()
@@ -174,8 +186,24 @@ class MediaParserPlugin(MaiBotPlugin):
                 read_reply=rt.cfg.enable_reply_parse,
             )
             if msg and (found := rt.find(msg.text)) and len(rt.tasks) < 24:
+                reaction = None
+                if msg.is_group and msg.message_id and msg.message_time:
+                    try:
+                        reaction = ReactionContext(
+                            message_id=int(msg.message_id),
+                            message_time=msg.message_time,
+                            self_id=int(msg.bot_id),
+                        )
+                    except (TypeError, ValueError):
+                        reaction = None
                 rt.spawn(
-                    rt.parse_and_send(msg.stream, msg.bot_id, found, automatic=True)
+                    rt.parse_and_send(
+                        msg.stream,
+                        msg.bot_id,
+                        found,
+                        automatic=True,
+                        reaction=reaction,
+                    )
                 )
         return {"action": "continue"}
 

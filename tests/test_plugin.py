@@ -22,14 +22,23 @@ spec = importlib.util.spec_from_file_location(
 plugin = importlib.util.module_from_spec(spec)
 sys.modules[spec.name] = plugin
 spec.loader.exec_module(plugin)
-from parser_under_test.core.data import ParseResult, Platform, SendGroup, TextContent
-from parser_under_test.core.incoming import incoming
+from parser_under_test.core.data import (
+    ParseResult,
+    Platform,
+    SendGroup,
+    TextContent,
+    VideoContent,
+)
 from parser_under_test.core.exception import DownloadLimitException
+from parser_under_test.core.incoming import incoming
+from parser_under_test.core.reaction import EmojiLikeArbiter, ReactionContext
 
 
 def message(*segments, stream="group-session", group=True):
     return {
         "session_id": stream,
+        "message_id": "123456",
+        "timestamp": "1700000000.0",
         "platform": "qq",
         "account_id": "99",
         "message_info": {
@@ -55,7 +64,11 @@ class IncomingTests(unittest.TestCase):
         msg["raw_message"].append(part("at", {"target_user_id": "111"}))
         self.assertIsNone(incoming(msg, require_at=False, read_reply=False))
         msg["raw_message"].append(part("at", {"target_user_id": "99"}))
-        self.assertIsNotNone(incoming(msg, require_at=True, read_reply=False))
+        captured = incoming(msg, require_at=True, read_reply=False)
+        self.assertIsNotNone(captured)
+        self.assertEqual(captured.message_id, "123456")
+        self.assertEqual(captured.message_time, 1700000000)
+        self.assertTrue(captured.is_group)
         msg["message_info"]["user_info"]["user_id"] = "99"
         self.assertIsNone(incoming(msg, require_at=False, read_reply=False))
 
@@ -82,6 +95,73 @@ class IncomingTests(unittest.TestCase):
         )
 
 
+class ReactionTests(unittest.IsolatedAsyncioTestCase):
+    async def test_single_bot_claims_reaction_and_continues(self):
+        calls = []
+        fetch_count = 0
+
+        async def api_call(name, **kwargs):
+            nonlocal fetch_count
+            calls.append((name, kwargs))
+            if name.endswith("fetch_emoji_like"):
+                fetch_count += 1
+                likes = [] if fetch_count == 1 else [{"tinyId": "99"}]
+                return {"status": "ok", "data": {"emojiLikesList": likes}}
+            return {"status": "ok"}
+
+        with patch("parser_under_test.core.reaction.asyncio.sleep", AsyncMock()):
+            won = await EmojiLikeArbiter(api_call).compete(
+                ReactionContext(message_id=123, message_time=60, self_id=99)
+            )
+
+        self.assertTrue(won)
+        set_calls = [
+            args for name, args in calls if name.endswith("set_msg_emoji_like")
+        ]
+        self.assertEqual([args["emoji_id"] for args in set_calls], [289])
+
+    async def test_other_bot_winning_feedback_skips_parse(self):
+        calls = []
+        feedback_fetches = 0
+
+        async def api_call(name, **kwargs):
+            nonlocal feedback_fetches
+            calls.append((name, kwargs))
+            if name.endswith("fetch_emoji_like"):
+                emoji = kwargs["params"]["emojiId"]
+                if emoji == "289":
+                    fetch_count = len([c for c in calls if c[0] == name])
+                    if fetch_count == 1:
+                        return {"status": "ok", "data": {"emojiLikesList": []}}
+                    return {
+                        "status": "ok",
+                        "data": {
+                            "emojiLikesList": [
+                                {"tinyId": "99"},
+                                {"tinyId": "100"},
+                            ]
+                        },
+                    }
+                feedback_fetches += 1
+                return {
+                    "status": "ok",
+                    "data": {"emojiLikesList": [{"tinyId": "100"}]},
+                }
+            return {"status": "ok"}
+
+        with patch("parser_under_test.core.reaction.asyncio.sleep", AsyncMock()):
+            won = await EmojiLikeArbiter(api_call).compete(
+                ReactionContext(message_id=123, message_time=60, self_id=99)
+            )
+
+        self.assertFalse(won)
+        self.assertEqual(feedback_fetches, 1)
+        set_calls = [
+            args for name, args in calls if name.endswith("set_msg_emoji_like")
+        ]
+        self.assertEqual([args["emoji_id"] for args in set_calls], [289])
+
+
 class SdkIntegrationTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.temp = tempfile.TemporaryDirectory()
@@ -102,6 +182,7 @@ class SdkIntegrationTests(unittest.IsolatedAsyncioTestCase):
         )
         self.conf = self.p.build_default_config()
         self.conf["general"]["admins"] = ["qq:10"]
+        self.conf["general"]["enable_emoji_reaction"] = False
         self.p.set_plugin_config(self.conf)
         await self.p.on_load()
         self.addAsyncCleanup(self.p.on_unload)
@@ -195,6 +276,25 @@ class SdkIntegrationTests(unittest.IsolatedAsyncioTestCase):
                 ],
                 "未匹配到已启用的平台",
             )
+
+    async def test_media_send_failure_does_not_emit_url_fallback(self):
+        rt = self.p.runtime
+        video = rt.cfg.cache_dir / "slow.mp4"
+        video.write_bytes(b"fixture-video")
+        result = ParseResult(
+            platform=Platform("bilibili", "B站"),
+            title="慢视频",
+            text="简介",
+            url="https://bilibili.com/BV1slow",
+            contents=[VideoContent(video)],
+        )
+        self.reject.add("send.hybrid")
+        with patch(
+            "parser_under_test.core.sender.transcode_video_audio_to_lc",
+            AsyncMock(return_value=video),
+        ):
+            self.assertFalse(await rt.sender.send_result("s", "99", result))
+        self.assertEqual([x[0] for x in self.calls], ["send.hybrid"])
 
     async def test_render_resources_and_forward_fallback(self):
         rt = self.p.runtime

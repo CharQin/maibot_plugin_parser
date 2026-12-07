@@ -40,7 +40,7 @@ class PluginSection(PluginConfigBase):
         json_schema_extra=ui("启用插件"),
     )
     config_version: str = Field(
-        default="1.0.0",
+        default="1.0.1",
         description="由插件自动维护，请勿手动修改。",
         json_schema_extra=ui("配置版本", hidden=True),
     )
@@ -118,6 +118,14 @@ class General(PluginConfigBase):
             hint="仅当适配器提供了引用消息正文时生效。",
         ),
     )
+    enable_emoji_reaction: bool = Field(
+        default=True,
+        description="NapCat 群聊中给触发解析的用户消息贴表情，并用于多机器人仲裁。",
+        json_schema_extra=ui(
+            "启用贴表情仲裁",
+            hint="使用 QQ 表情 289 占位、124 确认胜出；适配器不支持时会自动跳过，不影响解析。",
+        ),
+    )
     debounce_interval: int = Field(
         default=300,
         description="同一会话内重复链接的忽略时间，单位为秒。",
@@ -156,6 +164,15 @@ class General(PluginConfigBase):
         default=True,
         description="媒体下载或发送失败时在聊天中显示中文提示。",
         json_schema_extra=ui("显示下载失败提示"),
+    )
+    send_timeout: int = Field(
+        default=300,
+        description="等待适配器完成媒体发送的最长时间，单位为秒。",
+        json_schema_extra=ui(
+            "媒体发送超时（秒）",
+            hint="大视频上传可能超过 30 秒；缩短此值会增加误判失败和重复消息的风险。",
+        ),
+        gt=0,
     )
     download_timeout: int = Field(
         default=280,
@@ -522,7 +539,9 @@ class MetubeSettings(PlatformSettings):
     video_format: str = Field(
         default="mp4",
         description="MeTube 输出视频的目标容器格式。",
-        json_schema_extra=ui("目标视频格式", placeholder="mp4", hint="常用值：mp4、mkv、webm。"),
+        json_schema_extra=ui(
+            "目标视频格式", placeholder="mp4", hint="常用值：mp4、mkv、webm。"
+        ),
     )
     wait_timeout: int = Field(
         default=600,

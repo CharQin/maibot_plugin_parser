@@ -11,6 +11,9 @@ class Incoming:
     stream: str
     bot_id: str
     text: str
+    message_id: str = ""
+    message_time: int = 0
+    is_group: bool = False
 
 
 def incoming(message: dict, *, require_at: bool, read_reply: bool) -> Incoming | None:
@@ -62,4 +65,17 @@ def incoming(message: dict, *, require_at: bool, read_reply: bool) -> Incoming |
     if quoted and isinstance(quoted, str):
         text = extract_json_url(quoted) or quoted
     text = text.strip()
-    return Incoming(stream, bot_id, text) if text else None
+    if not text:
+        return None
+    try:
+        message_time = int(float(message.get("timestamp") or 0))
+    except (TypeError, ValueError, OverflowError):
+        message_time = 0
+    return Incoming(
+        stream,
+        bot_id,
+        text,
+        message_id=str(message.get("message_id") or "").strip(),
+        message_time=message_time,
+        is_group=bool(info.get("group_info")),
+    )

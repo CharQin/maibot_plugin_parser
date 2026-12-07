@@ -35,6 +35,12 @@ class MessageSender:
         self.renderer = renderer
         self.send = send
 
+    @property
+    def send_timeout_ms(self) -> int:
+        """Keep media RPCs alive longer than the host's 30-second default."""
+
+        return max(1000, int(float(self.cfg.send_timeout) * 1000))
+
     async def media(self, kind: str, path: Path) -> tuple[dict, int]:
         mode = self.cfg.adapter_mode
         size = path.stat().st_size
@@ -103,17 +109,11 @@ class MessageSender:
                     yield await self.media("file", path)
             except DownloadLimitException:
                 if self.cfg.show_download_fail_tip:
-                    yield (
-                        text(
-                            "媒体超过限制或此适配器不支持该类型。"
-                            + (result.display_url or "")
-                        ),
-                        0,
-                    )
+                    yield text("媒体超过限制或此适配器不支持该类型。"), 0
             except Exception as exc:
                 logger.warning("获取媒体失败：%s", type(exc).__name__)
                 if self.cfg.show_download_fail_tip:
-                    yield text("此项媒体获取失败。" + (result.display_url or "")), 0
+                    yield text("此项媒体获取失败。"), 0
             if isinstance(item, GraphicsContent):
                 for caption in (item.text, item.alt):
                     if caption:
@@ -125,16 +125,22 @@ class MessageSender:
                 {"user_id": bot_id or "0", "nickname": "解析器", "segments": [p]}
                 for p in parts
             ]
-            if await self.send.forward(nodes, stream):
+            if await self.send.forward(nodes, stream, timeout_ms=self.send_timeout_ms):
                 return True
         # 官方 QQ 不支持合并转发；独立消息也能避免把视频和说明拼成非法消息。
         for p in parts:
             if p["type"] == "text":
-                ok = await self.send.text(p["data"], stream)
+                ok = await self.send.text(
+                    p["data"], stream, timeout_ms=self.send_timeout_ms
+                )
             elif p["type"] == "image":
-                ok = await self.send.image(p["binary_data_base64"], stream)
+                ok = await self.send.image(
+                    p["binary_data_base64"], stream, timeout_ms=self.send_timeout_ms
+                )
             else:
-                ok = await self.send.hybrid([p], stream)
+                ok = await self.send.hybrid(
+                    [p], stream, timeout_ms=self.send_timeout_ms
+                )
             if not ok:
                 return False
         return True
@@ -182,6 +188,26 @@ class MessageSender:
                 any_sent |= ok
                 failed |= not ok
         if failed or not any_sent:
+            has_media = any(
+                isinstance(
+                    content,
+                    (
+                        ImageContent,
+                        VideoContent,
+                        DynamicContent,
+                        AudioContent,
+                        FileContent,
+                    ),
+                )
+                for group in groups
+                for content in group.contents
+            )
+            if has_media:
+                # NapCat may deliver a slow video after the adapter already
+                # reported a false or timed-out result. A URL fallback in this
+                # window appears as a text message followed by the video.
+                logger.warning("媒体发送状态未确认，已跳过文本链接兜底以避免重复消息")
+                return any_sent
             fallback = "\n".join(
                 str(v)
                 for v in (
@@ -192,5 +218,9 @@ class MessageSender:
                 if v
             )
             if fallback:
-                return bool(await self.send.text(fallback, stream))
+                return bool(
+                    await self.send.text(
+                        fallback, stream, timeout_ms=self.send_timeout_ms
+                    )
+                )
         return any_sent
