@@ -11,6 +11,7 @@ from ...config import PluginConfig
 from ...data import ImageContent, MediaContent, Platform, SendGroup
 from ...exception import DownloadException, DurationLimitException
 from ...log import logger
+from ...utils import safe_unlink
 from ..base import (
     BaseParser,
     Downloader,
@@ -201,13 +202,15 @@ class BilibiliParser(BaseParser):
         # 视频下载 task
         async def download_video():
             output_path = self.cfg.cache_dir / f"{video_info.bvid}-{page_num}.mp4"
-            if output_path.exists():
-                return output_path
+            if output_path.is_file():
+                if output_path.stat().st_size > 0:
+                    return output_path
+                await safe_unlink(output_path)
+            if page_info.duration > self.cfg.max_duration:
+                raise DurationLimitException
             v_url, a_url = await self.extract_download_urls(
                 video=video, page_index=page_info.index
             )
-            if page_info.duration > self.cfg.max_duration:
-                raise DurationLimitException
             if a_url is not None:
                 return await self.downloader.download_av_and_merge(
                     v_url,

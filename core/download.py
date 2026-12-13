@@ -110,6 +110,7 @@ class Downloader:
         file_name: str | None = None,
         headers: dict[str, str] | None = None,
         proxy: str | None = None,
+        allow_redirects: bool = True,
     ) -> Path:
         """流式下载"""
         if not file_name:
@@ -126,9 +127,14 @@ class Downloader:
         for attempt in range(retries + 1):
             try:
                 async with self.client.get(
-                    url, headers=headers, allow_redirects=True, proxy=proxy
+                    url,
+                    headers=headers,
+                    allow_redirects=allow_redirects,
+                    proxy=proxy,
                 ) as response:
-                    if response.status >= 400:
+                    if response.status >= 400 or (
+                        not allow_redirects and 300 <= response.status < 400
+                    ):
                         raise ClientError(f"HTTP {response.status} {response.reason}")
                     content_length = response.content_length
                     max_bytes = self.max_size * 1024 * 1024
@@ -221,11 +227,16 @@ class Downloader:
         audio_name: str | None = None,
         headers: dict[str, str] | None = None,
         proxy: str | None = None,
+        allow_redirects: bool = True,
     ) -> Path:
         if audio_name is None:
             audio_name = generate_file_name(url, ".mp3")
         return await self.streamd(
-            url, file_name=audio_name, headers=headers, proxy=proxy
+            url,
+            file_name=audio_name,
+            headers=headers,
+            proxy=proxy,
+            allow_redirects=allow_redirects,
         )
 
     @auto_task

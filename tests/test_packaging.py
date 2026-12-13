@@ -67,6 +67,10 @@ class PackagingTests(unittest.TestCase):
         }
         self.assertEqual(requirements, declared)
 
+    def test_manifest_declares_api_call_capability(self):
+        manifest = json.loads((ROOT / "_manifest.json").read_text(encoding="utf-8"))
+        self.assertIn("api.call", manifest.get("capabilities", []))
+
 
 if __name__ == "__main__":
     unittest.main()

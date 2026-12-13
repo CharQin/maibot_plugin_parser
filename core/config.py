@@ -24,6 +24,11 @@ class PluginConfig:
 
     def __init__(self, settings: Settings, data_dir: Path):
         self.__dict__.update(settings.general.model_dump())
+        self.admins = [
+            item.strip()
+            for item in (getattr(self, "admins", None) or [])
+            if isinstance(item, str) and item.strip()
+        ]
         self.proxy = self.proxy or None
         try:
             self.timezone = ZoneInfo(settings.general.timezone)

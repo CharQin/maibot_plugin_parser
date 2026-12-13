@@ -43,6 +43,85 @@ def get_ffmpeg_executable() -> str:
 
 
 _AUDIO_STREAM_RE = re.compile(r"Audio:\s*([^,\s]+)(?:\s*\(([^)]+)\))?", re.IGNORECASE)
+_DURATION_RE = re.compile(r"Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)")
+
+
+async def _probe_duration_seconds(path: Path) -> float:
+    """探测音视频时长（秒）；失败时返回 0.0。"""
+    ffprobe = shutil.which("ffprobe")
+    try:
+        if ffprobe:
+            probe = await asyncio.create_subprocess_exec(
+                ffprobe,
+                "-v",
+                "error",
+                "-show_entries",
+                "format=duration",
+                "-of",
+                "default=nw=1:nk=1",
+                str(path),
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.DEVNULL,
+            )
+            out, _ = await probe.communicate()
+            text = (out or b"").decode(errors="ignore").strip()
+            if text:
+                val = float(text)
+                return val if val > 0 else 0.0
+
+        probe = await asyncio.create_subprocess_exec(
+            get_ffmpeg_executable(),
+            "-hide_banner",
+            "-i",
+            str(path),
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        _, err = await probe.communicate()
+        match = _DURATION_RE.search((err or b"").decode(errors="ignore"))
+        if not match:
+            return 0.0
+        hours, minutes, seconds = match.groups()
+        return int(hours) * 3600 + int(minutes) * 60 + float(seconds)
+    except Exception as exc:
+        logger.warning(f"[视频] 时长探测失败: {exc}")
+        return 0.0
+
+
+def is_mp4_file(path: Path) -> bool:
+    """检查文件头是否为标准 MP4 (ftyp)。"""
+    try:
+        with path.open("rb") as handle:
+            header = handle.read(12)
+        return len(header) >= 8 and header[4:8] == b"ftyp"
+    except OSError:
+        return False
+
+
+def is_qq_official_voice_format(path: Path) -> bool:
+    """检查音频文件头是否属于 QQ 官方适配器支持的语音格式（SILK/WAV/OGG/MP3）。"""
+    try:
+        with path.open("rb") as handle:
+            binary = handle.read(16)
+    except OSError:
+        return False
+    if binary.startswith((b"\x02#!SILK_V3", b"#!SILK_V3")):
+        return True
+    if binary[:4] == b"RIFF" and binary[8:12] == b"WAVE":
+        return True
+    if binary.startswith(b"OggS"):
+        return True
+    if binary.startswith(b"ID3"):
+        return True
+    return (
+        len(binary) >= 4
+        and binary[0] == 0xFF
+        and (binary[1] & 0xE0) == 0xE0
+        and (binary[1] & 0x18) != 0x08
+        and (binary[1] & 0x06) == 0x02
+        and (binary[2] >> 4) not in (0, 15)
+        and (binary[2] & 0x0C) != 0x0C
+    )
 
 
 async def _probe_audio_profile(path: Path) -> str:
@@ -269,12 +348,16 @@ async def transcode_video_audio_to_lc(path: Path) -> Path:
 
     用于解决 QQ 等平台因音频 profile（如 HE-AACv2）导致的视频无法正常渲染问题。
     """
+    out_path = path.with_name(f"{path.stem}_lc.mp4")
+    if out_path.is_file() and out_path.stat().st_size > 0:
+        return out_path
+
     profile = await _probe_audio_profile(path)
 
     if not profile or profile.lower() in ("lc", "aac_lc", "aac lc"):
         return path
 
-    out_path = path.with_name(f"{path.stem}_lc.mp4")
+    temp_path = path.with_name(f".{path.stem}.{uuid4().hex}_lc.mp4")
     try:
         proc = await asyncio.create_subprocess_exec(
             get_ffmpeg_executable(),
@@ -291,30 +374,186 @@ async def transcode_video_audio_to_lc(path: Path) -> Path:
             "aac_low",
             "-movflags",
             "+faststart",
-            str(out_path),
+            str(temp_path),
             stdout=asyncio.subprocess.DEVNULL,
             stderr=asyncio.subprocess.PIPE,
         )
         _, err = await proc.communicate()
     except Exception as e:
-        await safe_unlink(out_path)
+        await safe_unlink(temp_path)
         logger.warning(f"[视频] ffmpeg 调用异常，跳过转码: {e}")
         return path
 
-    if proc.returncode != 0 or not out_path.exists():
-        await safe_unlink(out_path)
+    if proc.returncode != 0 or not temp_path.is_file() or temp_path.stat().st_size <= 0:
+        await safe_unlink(temp_path)
         logger.warning(
             f"[视频] 音频转码失败(profile={profile})，改用原文件: "
             f"{(err or b'')[:200]!r}"
         )
         return path
 
+    try:
+        await asyncio.to_thread(temp_path.replace, out_path)
+    except Exception as e:
+        await safe_unlink(temp_path)
+        logger.warning(f"[视频] 保存转码结果失败，改用原文件: {e}")
+        return path
+
     logger.info(
         f"[视频] 音频 {profile} -> AAC-LC 完成: {out_path.name} "
         f"({out_path.stat().st_size} bytes)"
     )
-    await safe_unlink(path)
     return out_path
+
+
+async def ensure_mp4_container(path: Path) -> Path:
+    """确保视频封装为 MP4 (ftyp)，满足 QQ 官方适配器等严格容器校验。"""
+    if await asyncio.to_thread(is_mp4_file, path):
+        return path
+
+    out_path = path.with_name(f"{path.stem}_mp4.mp4")
+    if out_path.is_file() and out_path.stat().st_size > 0 and await asyncio.to_thread(
+        is_mp4_file, out_path
+    ):
+        return out_path
+
+    temp_path = path.with_name(f".{path.stem}.{uuid4().hex}_mp4.mp4")
+    try:
+        for video_args in (
+            ["-c:v", "copy"],
+            ["-c:v", "libx264", "-preset", "veryfast", "-crf", "24"],
+        ):
+            proc = await asyncio.create_subprocess_exec(
+                get_ffmpeg_executable(),
+                "-y",
+                "-v",
+                "error",
+                "-i",
+                str(path),
+                *video_args,
+                "-c:a",
+                "aac",
+                "-profile:a",
+                "aac_low",
+                "-movflags",
+                "+faststart",
+                str(temp_path),
+                stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            await proc.communicate()
+            if (
+                proc.returncode == 0
+                and temp_path.is_file()
+                and temp_path.stat().st_size > 0
+                and await asyncio.to_thread(is_mp4_file, temp_path)
+            ):
+                await asyncio.to_thread(temp_path.replace, out_path)
+                return out_path
+            await safe_unlink(temp_path)
+    except Exception as exc:
+        await safe_unlink(temp_path)
+        logger.warning(f"[视频] MP4 重封装失败: {exc}")
+    return path
+
+
+async def compress_video_to_fit(path: Path, target_bytes: int) -> Path | None:
+    """将超大视频压缩至目标字节数以内（H.264 + AAC-LC），失败返回 None。"""
+    if target_bytes <= 0 or not path.is_file():
+        return None
+    if path.stat().st_size <= target_bytes:
+        return path
+
+    target_mb = max(1, target_bytes // (1024 * 1024))
+    out_path = path.with_name(f"{path.stem}_fit{target_mb}m.mp4")
+    if out_path.is_file() and 0 < out_path.stat().st_size <= target_bytes:
+        return out_path
+
+    duration = await _probe_duration_seconds(path)
+    if duration <= 0:
+        return None
+
+    audio_kbps = 64 if duration > 180 else 96
+    total_kbps = int((target_bytes * 8 * 0.86) / duration / 1000)
+    video_kbps = total_kbps - audio_kbps
+    if video_kbps < 120:
+        logger.warning(
+            "[视频] 时长 %.1fs 压缩至 %d MB 目标码率过低 (%dkbps)，放弃压缩",
+            duration,
+            target_mb,
+            video_kbps,
+        )
+        return None
+
+    vf_args: list[str] = []
+    if video_kbps < 450:
+        vf_args = ["-vf", "scale='min(854,iw)':-2"]
+    elif video_kbps < 900:
+        vf_args = ["-vf", "scale='min(1280,iw)':-2"]
+
+    temp_path = path.with_name(f".{path.stem}.{uuid4().hex}_fit.mp4")
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            get_ffmpeg_executable(),
+            "-y",
+            "-v",
+            "error",
+            "-i",
+            str(path),
+            *vf_args,
+            "-c:v",
+            "libx264",
+            "-preset",
+            "veryfast",
+            "-b:v",
+            f"{video_kbps}k",
+            "-maxrate",
+            f"{int(video_kbps * 1.25)}k",
+            "-bufsize",
+            f"{int(video_kbps * 2)}k",
+            "-c:a",
+            "aac",
+            "-profile:a",
+            "aac_low",
+            "-b:a",
+            f"{audio_kbps}k",
+            "-movflags",
+            "+faststart",
+            str(temp_path),
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        _, err = await proc.communicate()
+        if (
+            proc.returncode != 0
+            or not temp_path.is_file()
+            or temp_path.stat().st_size <= 0
+        ):
+            await safe_unlink(temp_path)
+            logger.warning(
+                "[视频] 自动压缩失败: %r", (err or b"")[:200]
+            )
+            return None
+        if temp_path.stat().st_size > target_bytes:
+            logger.warning(
+                "[视频] 压缩后仍超过目标体积: %.2f MB > %.2f MB",
+                temp_path.stat().st_size / 1024 / 1024,
+                target_bytes / 1024 / 1024,
+            )
+            await safe_unlink(temp_path)
+            return None
+        await asyncio.to_thread(temp_path.replace, out_path)
+        logger.info(
+            "[视频] 自动压缩完成: %s (%.2f MB -> %.2f MB)",
+            out_path.name,
+            path.stat().st_size / 1024 / 1024,
+            out_path.stat().st_size / 1024 / 1024,
+        )
+        return out_path
+    except Exception as exc:
+        await safe_unlink(temp_path)
+        logger.warning(f"[视频] 自动压缩异常: {exc}")
+        return None
 
 
 def fmt_size(file_path: Path) -> str:

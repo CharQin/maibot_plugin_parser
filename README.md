@@ -16,7 +16,7 @@
 
    不要单独安装 `maibot-plugin-sdk`，它由 MaiBot 宿主提供；插件包也没有把它声明为可安装依赖，以免替换共享环境中的 SDK。
 4. 视频合并和转码会优先调用系统 `ffmpeg`，缺失时自动使用 `imageio-ffmpeg` 附带的二进制，因此不再要求手工安装系统 `ffmpeg`。`ffprobe` 也是可选的。部分 YouTube/Metube 格式仍可能需要 Node.js，但普通图文和 B 站等解析不依赖它。
-5. 默认按 **NapCat** 格式发送。使用 QQ 官方适配器时，把配置 `general.adapter_mode` 改成 `qq_official`；其他适配器先选 `basic`。
+5. 默认使用 **`auto`（自动识别）**，可按会话自动适配 NapCat / SnowLuma / OneBot，以及 MaiBot 仓库内置的 **QQ 官方（`qq_official`）**、**Telegram（`telegram`）** 和 **微信 ClawBot（`weixin_clawbot`）** 适配器；也可在 `general.adapter_mode` 中手工指定。
 6. 在私聊或群里发一条**公开可访问**的 B 站视频链接。默认无需加命令或 @；普通聊天不拦截。发相同链接测试时注意默认有 **300 秒**的会话内防抖。
 
 ## 平台与配置
@@ -27,11 +27,14 @@
 
 ```toml
 [general]
-adapter_mode = "napcat"
+adapter_mode = "auto"
 admins = ["qq:12345678"] # 换为实际管理员的平台和账号；默认为空
 require_at_in_group = false
 enable_reply_parse = false
 enable_emoji_reaction = true
+show_download_fail_tip = true
+show_parse_fail_tip = true
+auto_compress_video = true
 send_timeout = 300
 cache_retention_hours = 24
 whitelist = []            # 填 MaiBot 的 session_id，不是群号或 AstrBot 会话串
@@ -44,7 +47,13 @@ enable = true
 - **命令**：授权管理员可用 `/解析状态` 查询当前会话 ID、适配器、启用平台数、贴表情仲裁和发送超时；`/关闭解析`、`/开启解析` 的效果跨重启保留。配置黑名单优先于白名单，命令不会覆盖配置中的限制。管理员按 `平台:用户ID` 精确区分；Host 已认证的本地操作员也可管理。
 - **B 站登录**：管理员在**私聊**发送 `/登录B站` 或 `/blogin` 扫码。需要登录态的平台也可以在对应配置节填写自己的 Cookie。运行数据位于实例的 `data/plugins/local.media-parser/`；Cookie、二维码和配置不要公开。缓存清理只针对 `cache`，不会清除登录态。
 - **分享卡片 / 引用**：能从结构化 JSON、小程序卡片或适配器保留的分享文字提取链接。开启 `enable_reply_parse` 后，支持解析引用中实际附带的文字；若适配器只传了消息 ID，不会凭空还原原文。专门 @ 其他人的消息会跳过。
-- **媒体发送**：NapCat 支持合并转发；QQ 官方适配器按顺序逐项发送。为避免超过 MaiBot 的进程间消息大小限制，单个媒体默认最多内联发送 **16 MiB**。媒体发送等待适配器确认的最长时间由 `general.send_timeout` 控制，默认 **300 秒**；失败时不会再立即回退成带视频链接的文字消息，避免适配器延迟送达时出现“先链接、后视频”。自动缓存清理只删除超过 `general.cache_retention_hours`（默认 24 小时）未修改的文件，不会直接清空正在使用的缓存目录。同机部署或**两个容器以同一绝对路径挂载缓存**的 NapCat，可开启 `general.shared_media_paths`，以缓存文件路径发送视频和文件。`basic` 只发送文本、图片及可用的来源链接。
+- **媒体发送与多适配器**：
+  - **NapCat / SnowLuma / OneBot**：支持合并转发、图片、语音、视频和文件；20 MiB 以内走内联发送，更大媒体在开启 `shared_media_paths` 时走共享路径，否则自动通过 NapCat `upload_file_stream` 分片流式上传，无需跨容器挂载目录即可发送大视频。
+  - **QQ 官方（内置）**：按顺序逐项发送文本、图片、语音、MP4 视频与文件；不支持的语音格式自动降级为文件；视频超出内联上限时可通过 `auto_compress_video` 自动压缩后发送。
+  - **Telegram（内置）**：支持文本、图片、语音，多图自动通过转发节点合并为相册；不支持的视频/文件自动取消下载并改发预览卡片，支持提取转发消息中的链接。
+  - **微信 ClawBot（内置）与基础模式**：发送文本、图片和预览卡片，自动跳过不支持的媒体类型。
+  - **失败提示开关**：`general.show_download_fail_tip` 控制媒体获取/超限/不支持提示，`general.show_parse_fail_tip` 控制链接解析失败提示；关闭后静默跳过，不向聊天发送报错文本。
+  - 媒体发送等待适配器确认的最长时间由 `general.send_timeout` 控制，默认 **300 秒**；失败时不会立即回退成带视频链接的文字消息，避免适配器延迟送达时出现“先链接、后视频”。自动缓存清理只删除超过 `general.cache_retention_hours`（默认 24 小时）未修改的文件。
 - **模型工具**：`parse_media_url` 只在有会话上下文时发送，遵守相同的黑白名单。其他插件如需调用，可手动打开 `general.enable_plugin_api`，使用 `ctx.api.call("local.media-parser.parse_and_send", version="1", url=..., stream_id=...)`。跨进程只返回状态，不传旧版带本地文件和异步任务的 `ParseResult` 对象。
 - **贴表情与多机器人**：NapCat 群聊自动解析会恢复原项目的表情仲裁：使用 QQ 表情 289 占位、124 确认胜出，并给触发解析的用户消息贴表情。默认开启，可在配置 `general.enable_emoji_reaction` 关闭；适配器未提供贴表情 API 时自动跳过仲裁，不影响正常解析。
 

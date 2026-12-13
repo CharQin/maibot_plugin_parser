@@ -1,5 +1,31 @@
 # 更新日志
 
+## v1.0.6
+
+### 修复
+
+- 修复网易云直链与外链路由未严格校验真实主机导致的 SSRF 及 Cookie 泄露风险：校验解析后的主机名，拒绝 userinfo、非 HTTP(S)、IP/私网/回环目标及危险重定向，且平台 Cookie 仅允许发送给 `https://music.163.com` 接口请求，绝不携带至媒体下载。
+- 修复 `_manifest.json` 缺少 `api.call` 能力声明，导致贴表情仲裁与跨插件适配器 API 调用被宿主拦截的问题。
+- 修复大视频在未开启共享路径（如 Docker 跨容器部署）时因 16 MiB 内联帧上限频繁报错“媒体超过限制或此适配器不支持该类型”的问题：
+  - 将内联上限提升至安全区间（20 MiB），并对 NapCat / SnowLuma / OneBot 适配器实现基于 `adapter.napcat.file.upload_file_stream` 的 2 MiB 分片流式上传，无需共享挂载即可无损发送大视频和大文件。
+  - 在适配器不支持流式上传时，自动通过内置 `ffmpeg` 压缩大视频兜底（可通过 `general.auto_compress_video` 开关控制）。
+- 修复抖音视频画质探测总是选择最大体积（可能超过配置上限）的问题，改为优先选择不超过大小上限的最高画质。
+- 修复 B 站视频时长检查在获取下载链接之后执行以及可能复用 0 字节缓存文件的问题。
+- 修复视频音频 AAC-LC 转码写入非原子化及潜在并发删除源文件的问题。
+- 修复 `FileContent` 构造时丢失自定义文件名的问题。
+
+### 优化
+
+- 全面适配 MaiBot 仓库自带内置适配器（QQ 官方 `qq_official`、Telegram `telegram`、微信 ClawBot `weixin_clawbot`）以及 SnowLuma / NapCat / OneBot 适配器：
+  - `general.adapter_mode` 新增 `auto`（默认，按会话自动识别）、`telegram`、`weixin_clawbot` 模式。
+  - QQ 官方适配器自动校验 MP4 容器并将不支持的语音格式降级为文件发送。
+  - Telegram 适配器支持转发消息中的链接提取、多图自动合并为相册，遇到不支持的视频/文件时自动取消多余下载并改发预览卡片。
+  - 微信 ClawBot 适配器自动跳过不支持的合并转发/语音/视频并改发预览卡片与图片。
+  - 贴表情仲裁新增 `get_emoji_likes` 兜底，兼容更多 SnowLuma / OneBot 端。
+- 细化并可控化失败提示：
+  - 媒体超大小、超时长、传输超限、适配器不支持、下载失败分别给出清晰中文说明。
+  - 新增 `general.show_parse_fail_tip` 配置，并与 `general.show_download_fail_tip` 分别控制链接解析失败提示和媒体获取失败提示；关闭后可完全静默处理失败。
+
 ## v1.0.5
 
 ### 修复

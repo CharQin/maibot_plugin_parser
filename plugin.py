@@ -16,14 +16,23 @@ from .core.clean import CacheCleaner
 from .core.config import PluginConfig
 from .core.debounce import Debouncer
 from .core.download import Downloader
-from .core.incoming import incoming
+from .core.incoming import detect_adapter_mode, incoming
 from .core.log import logger
 from .core.parsers import BaseParser
 from .core.reaction import EmojiLikeArbiter, ReactionContext
 from .core.render import Renderer
 from .core.sender import MessageSender
-from .core.utils import URL_RE
+from .core.utils import URL_RE, LimitedSizeDict
 from .settings import Settings
+
+_ADAPTER_MODE_LABELS = {
+    "auto": "自动识别",
+    "napcat": "NapCat / OneBot",
+    "qq_official": "QQ 官方",
+    "telegram": "Telegram",
+    "weixin_clawbot": "微信 ClawBot",
+    "basic": "基础模式",
+}
 
 
 class ParserRuntime:
@@ -37,7 +46,8 @@ class ParserRuntime:
         self.parsers = {}
         self.patterns = []
         self.debouncer = Debouncer(cfg)
-        self.sender = MessageSender(cfg, Renderer(cfg), send)
+        self.sender = MessageSender(cfg, Renderer(cfg), send, api_call=api)
+        self.stream_adapters: LimitedSizeDict[str, str] = LimitedSizeDict(max_size=512)
         self.slots = asyncio.Semaphore(3)
 
     async def start(self):
@@ -83,16 +93,28 @@ class ParserRuntime:
         await asyncio.gather(*pending, return_exceptions=True)
         await self.resources.aclose()
 
-    async def parse_and_send(self, stream, bot_id, found, *, automatic, reaction=None):
+    async def parse_and_send(
+        self,
+        stream,
+        bot_id,
+        found,
+        *,
+        automatic,
+        reaction=None,
+        adapter_mode=None,
+    ):
         parser, key, match = found
         async with self.slots:
             if not self.cfg.allows(stream):
                 return "当前会话未启用解析"
+            effective_mode = self.sender.resolve_adapter_mode(
+                adapter_mode or self.stream_adapters.get(stream)
+            )
             if (
                 automatic
                 and reaction is not None
                 and self.cfg.enable_emoji_reaction
-                and self.cfg.adapter_mode == "napcat"
+                and effective_mode == "napcat"
                 and not await self.reaction.compete(reaction)
             ):
                 return "已由其他机器人处理"
@@ -116,14 +138,19 @@ class ParserRuntime:
                         ),
                         None,
                     )
-                ok = await self.sender.send_result(stream, bot_id, result)
+                ok = await self.sender.send_result(
+                    stream, bot_id, result, adapter_mode=effective_mode
+                )
                 return "已发送解析结果" if ok else "未能发送解析结果"
             except Exception as exc:
                 # 站点异常可能带签名 URL 或凭证，不把原始异常转发到聊天。
                 logger.warning(
                     "%s 解析或发送失败：%s", parser.platform.name, type(exc).__name__
                 )
-                if automatic and self.cfg.show_download_fail_tip:
+                show_parse_tip = getattr(
+                    self.cfg, "show_parse_fail_tip", self.cfg.show_download_fail_tip
+                )
+                if automatic and show_parse_tip:
                     if result is None:
                         await self.send.text(
                             f"{parser.platform.display_name}解析失败，请检查链接或稍后重试。",
@@ -189,9 +216,17 @@ class MediaParserPlugin(MaiBotPlugin):
                 require_at=rt.cfg.require_at_in_group,
                 read_reply=rt.cfg.enable_reply_parse,
             )
+            if msg:
+                rt.stream_adapters[msg.stream] = msg.adapter_mode
             if msg and (found := rt.find(msg.text)) and len(rt.tasks) < 24:
                 reaction = None
-                if msg.is_group and msg.message_id and msg.message_time:
+                effective_mode = rt.sender.resolve_adapter_mode(msg.adapter_mode)
+                if (
+                    effective_mode == "napcat"
+                    and msg.is_group
+                    and msg.message_id
+                    and msg.message_time
+                ):
                     try:
                         reaction = ReactionContext(
                             message_id=int(msg.message_id),
@@ -207,6 +242,7 @@ class MediaParserPlugin(MaiBotPlugin):
                         found,
                         automatic=True,
                         reaction=reaction,
+                        adapter_mode=msg.adapter_mode,
                     )
                 )
         return {"action": "continue"}
@@ -233,17 +269,26 @@ class MediaParserPlugin(MaiBotPlugin):
         if not (is_local_operator is True or f"{platform}:{user_id}" in rt.cfg.admins):
             reply = "没有解析插件的管理权限"
         elif op == "解析状态":
-            mode = {
-                "napcat": "NapCat",
-                "qq_official": "QQ 官方",
-                "basic": "基础模式",
-            }.get(rt.cfg.adapter_mode, rt.cfg.adapter_mode)
+            configured_mode = rt.cfg.adapter_mode
+            detected_mode = rt.stream_adapters.get(stream_id) or detect_adapter_mode(
+                platform, stream_id=stream_id
+            )
+            effective_mode = rt.sender.resolve_adapter_mode(detected_mode)
+            mode_text = _ADAPTER_MODE_LABELS.get(configured_mode, configured_mode)
+            if configured_mode == "auto":
+                eff_label = _ADAPTER_MODE_LABELS.get(effective_mode, effective_mode)
+                mode_text = f"{mode_text}（当前：{eff_label}）"
+            show_parse_tip = getattr(
+                rt.cfg, "show_parse_fail_tip", rt.cfg.show_download_fail_tip
+            )
             reply = (
                 f"当前会话：{stream_id}\n"
                 f"解析：{'开启' if rt.cfg.allows(stream_id) else '关闭'}\n"
-                f"适配器：{mode}\n"
+                f"适配器：{mode_text}\n"
                 f"已启用平台：{len(rt.parsers)} 个\n"
                 f"贴表情仲裁：{'开启' if rt.cfg.enable_emoji_reaction else '关闭'}\n"
+                f"媒体失败提示：{'开启' if rt.cfg.show_download_fail_tip else '关闭'}｜"
+                f"解析失败提示：{'开启' if show_parse_tip else '关闭'}\n"
                 f"媒体发送超时：{rt.cfg.send_timeout} 秒"
             )
         elif op in ("开启解析", "关闭解析"):
@@ -306,9 +351,21 @@ class MediaParserPlugin(MaiBotPlugin):
             return {"content": "未匹配到已启用的平台"}
         if len(rt.tasks) >= 24:
             return {"content": "解析队列已满，请稍后重试"}
+        platform = str(kwargs.get("platform") or "")
+        detected_mode = rt.stream_adapters.get(stream_id) or (
+            detect_adapter_mode(platform, stream_id=stream_id)
+            if (platform or stream_id)
+            else None
+        )
         return {
             "content": await rt.spawn(
-                rt.parse_and_send(stream_id, "", found, automatic=False)
+                rt.parse_and_send(
+                    stream_id,
+                    "",
+                    found,
+                    automatic=False,
+                    adapter_mode=detected_mode,
+                )
             )
         }
 

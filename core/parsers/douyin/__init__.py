@@ -323,7 +323,12 @@ class DouyinParser(BaseParser):
         if not probed_by_size:
             raise ParseException("can't probe play endpoint")
 
-        return max(probed_by_size.values(), key=lambda item: item.size)
+        fitting = [
+            item for item in probed_by_size.values() if item.size <= self.cfg.max_size
+        ]
+        if fitting:
+            return max(fitting, key=lambda item: item.size)
+        return min(probed_by_size.values(), key=lambda item: item.size)
 
     @staticmethod
     def _extract_response_size(headers) -> int:

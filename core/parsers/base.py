@@ -347,4 +347,4 @@ class BaseParser:
                 proxy=self.proxy,
             )
 
-        return FileContent(url_or_task)
+        return FileContent(url_or_task, name=name)

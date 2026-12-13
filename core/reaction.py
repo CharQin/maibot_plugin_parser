@@ -12,6 +12,7 @@ from .log import logger
 ApiCall = Callable[..., Awaitable[Any]]
 _SET_API = "adapter.napcat.message.set_msg_emoji_like"
 _FETCH_API = "adapter.napcat.message.fetch_emoji_like"
+_FETCH_FALLBACK_API = "adapter.napcat.message.get_emoji_likes"
 
 
 @dataclass(frozen=True, slots=True)
@@ -91,21 +92,41 @@ class EmojiLikeArbiter:
         self._raise_if_failed(result)
 
     async def _fetch_users(self, message_id: int, emoji_id: int) -> list[int] | None:
-        try:
-            result = await self._api_call(
+        result = None
+        for api_name, params in (
+            (
                 _FETCH_API,
-                version="1",
-                params={
+                {
                     "message_id": message_id,
                     "emojiId": str(emoji_id),
                     "emojiType": "1",
                     "count": 20,
                 },
-            )
-            self._raise_if_failed(result)
-        except asyncio.CancelledError:
-            raise
-        except Exception:  # noqa: BLE001
+            ),
+            (
+                _FETCH_FALLBACK_API,
+                {
+                    "message_id": message_id,
+                    "emoji_id": str(emoji_id),
+                    "emoji_type": "1",
+                    "count": 20,
+                },
+            ),
+        ):
+            try:
+                candidate = await self._api_call(
+                    api_name,
+                    version="1",
+                    params=params,
+                )
+                self._raise_if_failed(candidate)
+                result = candidate
+                break
+            except asyncio.CancelledError:
+                raise
+            except Exception:  # noqa: BLE001
+                continue
+        if result is None:
             return None
 
         data = result.get("data", result) if isinstance(result, dict) else result

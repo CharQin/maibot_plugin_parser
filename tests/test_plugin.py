@@ -27,6 +27,8 @@ spec.loader.exec_module(plugin)
 from parser_under_test.core.clean import CacheCleaner
 from parser_under_test.core.config import PluginConfig
 from parser_under_test.core.data import (
+    AudioContent,
+    ImageContent,
     ParseResult,
     Platform,
     SendGroup,
@@ -34,8 +36,14 @@ from parser_under_test.core.data import (
     VideoContent,
 )
 from parser_under_test.core.debounce import Debouncer
-from parser_under_test.core.exception import DownloadLimitException
-from parser_under_test.core.incoming import incoming
+from parser_under_test.core.exception import (
+    DownloadException,
+    DownloadLimitException,
+    DurationLimitException,
+    SizeLimitException,
+    UnsupportedMediaException,
+)
+from parser_under_test.core.incoming import detect_adapter_mode, incoming
 from parser_under_test.core.reaction import EmojiLikeArbiter, ReactionContext
 from parser_under_test.core.utils import first_url
 
@@ -546,6 +554,377 @@ class SdkIntegrationTests(unittest.IsolatedAsyncioTestCase):
         await self.reload()
         self.assertTrue(d.client.closed)
         self.assertTrue(slow.cancelled())
+
+    async def test_napcat_stream_upload_sends_large_video_without_shared_paths(self):
+        rt = self.p.runtime
+        rt.cfg.adapter_mode = "napcat"
+        rt.cfg.shared_media_paths = False
+        video = rt.cfg.cache_dir / "big_clip.mp4"
+        payload_bytes = b"0123456789"
+        video.write_bytes(payload_bytes)
+
+        stream_calls = []
+
+        async def fake_api(name, **kwargs):
+            stream_calls.append((name, kwargs))
+            params = kwargs["params"]
+            if params.get("is_complete"):
+                return {
+                    "status": "ok",
+                    "retcode": 0,
+                    "data": {
+                        "status": "file_complete",
+                        "file_path": "/app/napcat/temp/big_clip.mp4",
+                    },
+                }
+            return {"status": "ok", "retcode": 0, "data": {"status": "chunk_received"}}
+
+        rt.sender.api_call = fake_api
+        with (
+            patch("parser_under_test.core.sender.INLINE_BYTES", 4),
+            patch("parser_under_test.core.sender.STREAM_CHUNK_BYTES", 3),
+        ):
+            seg, inline_size = await rt.sender.media("video", video)
+
+        self.assertEqual(inline_size, 0)
+        self.assertEqual(
+            seg,
+            {
+                "type": "dict",
+                "data": {
+                    "type": "video",
+                    "data": {
+                        "name": "big_clip.mp4",
+                        "file": "file:///app/napcat/temp/big_clip.mp4",
+                    },
+                },
+            },
+        )
+        # 10 bytes / 3 bytes per chunk = 4 chunks + 1 completion call
+        self.assertEqual(len(stream_calls), 5)
+        self.assertEqual(stream_calls[0][0], "adapter.napcat.file.upload_file_stream")
+        self.assertEqual(stream_calls[0][1]["params"]["total_chunks"], 4)
+        self.assertTrue(stream_calls[0][1]["params"]["expected_sha256"])
+        self.assertTrue(stream_calls[-1][1]["params"]["is_complete"])
+
+    async def test_napcat_stream_failure_resets_and_falls_back_to_compression(self):
+        rt = self.p.runtime
+        rt.cfg.adapter_mode = "napcat"
+        rt.cfg.auto_compress_video = True
+        video = rt.cfg.cache_dir / "large.mp4"
+        video.write_bytes(b"0123456789")
+        small = rt.cfg.cache_dir / "large_fit.mp4"
+        small.write_bytes(b"ok")
+
+        seen = []
+
+        async def failing_api(name, **kwargs):
+            params = kwargs["params"]
+            seen.append(params)
+            if params.get("chunk_index") == 1:
+                raise RuntimeError("stream unsupported")
+            return {"status": "ok", "retcode": 0}
+
+        rt.sender.api_call = failing_api
+        with (
+            patch("parser_under_test.core.sender.INLINE_BYTES", 4),
+            patch("parser_under_test.core.sender.STREAM_CHUNK_BYTES", 3),
+            patch(
+                "parser_under_test.core.sender.compress_video_to_fit",
+                AsyncMock(return_value=small),
+            ),
+        ):
+            seg, inline_size = await rt.sender.media("video", video)
+
+        self.assertEqual(inline_size, 2)
+        self.assertEqual(
+            base64.b64decode(seg["data"]["data"]["binary_data_base64"]), b"ok"
+        )
+        self.assertTrue(any(p.get("reset") is True for p in seen))
+
+    async def test_fail_tip_toggles_control_media_and_parse_error_messages(self):
+        rt = self.p.runtime
+
+        async def fail_size():
+            raise SizeLimitException()
+
+        async def fail_duration():
+            raise DurationLimitException()
+
+        async def fail_download():
+            raise DownloadException("boom")
+
+        # 关闭媒体失败提示时，任何媒体获取失败都不向聊天发送报错消息。
+        rt.cfg.show_download_fail_tip = False
+        for coro_fn in (fail_size, fail_duration, fail_download):
+            task = asyncio.create_task(coro_fn())
+            result = ParseResult(
+                platform=Platform("bilibili", "B站"),
+                title="失败测试",
+                url="https://bilibili.com/BV1fail",
+                contents=[VideoContent(task)],
+            )
+            self.calls.clear()
+            self.assertFalse(await rt.sender.send_result("s", "99", result))
+            self.assertEqual(self.calls, [])
+
+        # 开启媒体失败提示时，区分大小上限、时长上限和普通获取失败。
+        rt.cfg.show_download_fail_tip = True
+        expectations = [
+            (fail_size, "大小超过上限"),
+            (fail_duration, "时长超过上限"),
+            (fail_download, "获取失败"),
+        ]
+        for coro_fn, keyword in expectations:
+            task = asyncio.create_task(coro_fn())
+            result = ParseResult(
+                platform=Platform("bilibili", "B站"),
+                title="失败测试",
+                url="https://bilibili.com/BV1fail",
+                contents=[VideoContent(task)],
+            )
+            self.calls.clear()
+            self.assertTrue(await rt.sender.send_result("s", "99", result))
+            self.assertEqual(len(self.calls), 1)
+            self.assertIn(keyword, self.calls[0][1]["text"])
+
+        # 关闭解析失败提示时，自动解析抛出异常也不向聊天发送报错消息。
+        rt.cfg.show_parse_fail_tip = False
+        parser = rt.parsers["bilibili"]
+        found = rt.find("BV1xx411c7mD")
+        self.calls.clear()
+        with patch.object(parser, "parse", AsyncMock(side_effect=RuntimeError("net"))):
+            await rt.parse_and_send("s", "99", found, automatic=True)
+        self.assertEqual(self.calls, [])
+
+    async def test_builtin_adapters_detection_and_sending(self):
+        rt = self.p.runtime
+        rt.cfg.adapter_mode = "auto"
+
+        # 1. 检测内置适配器模式
+        self.assertEqual(
+            detect_adapter_mode("qq", {"qq_official_user_openid": "abc"}),
+            "qq_official",
+        )
+        self.assertEqual(detect_adapter_mode("qq", {"self_id": "123"}), "napcat")
+        self.assertEqual(detect_adapter_mode("telegram", {}), "telegram")
+        self.assertEqual(detect_adapter_mode("weixin_clawbot", {}), "weixin_clawbot")
+
+        # 2. Telegram：支持解析转发消息里的链接；图集走 forward 相册；视频自动改发预览卡片并取消下载
+        tg_msg = {
+            "session_id": "telegram_private_1",
+            "message_id": "100:200",
+            "timestamp": "1700000000",
+            "platform": "telegram",
+            "account_id": "bot1",
+            "message_info": {"user_info": {"user_id": "42"}, "additional_config": {}},
+            "raw_message": [
+                {
+                    "type": "forward",
+                    "data": [
+                        {
+                            "user_id": "77",
+                            "content": [
+                                {"type": "text", "data": "看 https://b23.tv/tgfwd"}
+                            ],
+                        }
+                    ],
+                }
+            ],
+        }
+        tg_in = incoming(tg_msg, require_at=False, read_reply=False)
+        self.assertIsNotNone(tg_in)
+        self.assertEqual(tg_in.adapter_mode, "telegram")
+        self.assertIn("https://b23.tv/tgfwd", tg_in.text)
+
+        pending_video = asyncio.create_task(asyncio.sleep(60))
+        rt.cfg.show_download_fail_tip = False
+        tg_result = ParseResult(
+            platform=Platform("bilibili", "B站"),
+            title="Telegram 视频测试",
+            text="简介",
+            url="https://bilibili.com/BV1tg",
+            contents=[VideoContent(pending_video)],
+        )
+        self.calls.clear()
+        self.assertTrue(
+            await rt.sender.send_result(
+                "telegram_private_1", "bot1", tg_result, adapter_mode="telegram"
+            )
+        )
+        await asyncio.sleep(0)
+        self.assertTrue(pending_video.cancelled())
+        self.assertEqual([c[0] for c in self.calls], ["send.image"])
+
+        # Telegram 多图走 send.forward（由 telegram_adapter 合并为相册）
+        img1 = rt.cfg.cache_dir / "tg1.jpg"
+        img2 = rt.cfg.cache_dir / "tg2.jpg"
+        Image.new("RGB", (16, 16), "red").save(img1)
+        Image.new("RGB", (16, 16), "blue").save(img2)
+        tg_album = ParseResult(
+            platform=Platform("xhs", "小红书"),
+            title="图集",
+            send_groups=[
+                SendGroup(
+                    contents=[ImageContent(img1), ImageContent(img2)],
+                    render_card=False,
+                )
+            ],
+        )
+        self.calls.clear()
+        self.assertTrue(
+            await rt.sender.send_result(
+                "telegram_private_1", "bot1", tg_album, adapter_mode="telegram"
+            )
+        )
+        self.assertEqual([c[0] for c in self.calls], ["send.forward"])
+
+        # 3. 微信 ClawBot：不支持 forward 与语音，逐项发送图片
+        wx_result = ParseResult(
+            platform=Platform("xhs", "小红书"),
+            title="微信图集",
+            send_groups=[
+                SendGroup(
+                    contents=[ImageContent(img1), ImageContent(img2)],
+                    render_card=False,
+                )
+            ],
+        )
+        self.calls.clear()
+        self.assertTrue(
+            await rt.sender.send_result(
+                "weixin_clawbot_private_1",
+                "wx1",
+                wx_result,
+                adapter_mode="weixin_clawbot",
+            )
+        )
+        self.assertEqual([c[0] for c in self.calls], ["send.image", "send.image"])
+        with self.assertRaises(UnsupportedMediaException):
+            await rt.sender.media("voice", img1, adapter_mode="weixin_clawbot")
+
+        # 4. QQ 官方：非 SILK/MP3/WAV/OGG 语音自动降级为 file，不发 forward
+        flac = rt.cfg.cache_dir / "track.flac"
+        flac.write_bytes(b"fLaC0000")
+        seg, _ = await rt.sender.media("voice", flac, adapter_mode="qq_official")
+        self.assertEqual(seg["type"], "file")
+        self.assertEqual(seg["data"]["name"], "track.flac")
+        self.assertIn("base64", seg["data"])
+
+    async def test_reaction_fallback_to_get_emoji_likes(self):
+        calls = []
+
+        async def api_call(name, **kwargs):
+            calls.append(name)
+            if name.endswith("fetch_emoji_like"):
+                raise RuntimeError("unsupported")
+            if name.endswith("get_emoji_likes"):
+                return {"status": "ok", "data": {"likes": [{"user_id": "99"}]}}
+            return {"status": "ok"}
+
+        with patch("parser_under_test.core.reaction.asyncio.sleep", AsyncMock()):
+            won = await EmojiLikeArbiter(api_call).compete(
+                ReactionContext(message_id=123, message_time=60, self_id=99)
+            )
+        self.assertFalse(won)
+        self.assertIn("adapter.napcat.message.get_emoji_likes", calls)
+
+    async def test_douyin_probe_prefers_variant_within_max_size(self):
+        from parser_under_test.core.parsers.douyin import DouyinParser
+
+        rt = self.p.runtime
+        parser: DouyinParser = rt.parsers["douyin"]
+        rt.cfg.max_size = 50 * 1024 * 1024
+
+        class FakeResp:
+            def __init__(self, size, url):
+                self.status = 206
+                self.headers = {"Content-Range": f"bytes 0-1/{size}"}
+                self.url = url
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                return False
+
+        sizes = {
+            "1080p": 120 * 1024 * 1024,
+            "720p": 40 * 1024 * 1024,
+            "540p": 18 * 1024 * 1024,
+            "360p": 8 * 1024 * 1024,
+        }
+
+        def fake_get(url, **kwargs):
+            for ratio, sz in sizes.items():
+                if f"ratio={ratio}" in url:
+                    return FakeResp(sz, f"https://cdn.example/{ratio}.mp4")
+            raise AssertionError(url)
+
+        with patch.object(parser.session, "get", side_effect=fake_get):
+            probed = await parser.probe_video_url("vid123", "https://www.iesdouyin.com/")
+        self.assertEqual(probed.url, "https://cdn.example/720p.mp4")
+        self.assertEqual(probed.size, 40 * 1024 * 1024)
+
+    async def test_ncm_rejects_ssrf_userinfo_and_scopes_cookies(self):
+        from parser_under_test.core.exception import ParseException
+        from parser_under_test.core.parsers.ncm import validate_ncm_url
+
+        self.conf["ncm"]["enable"] = True
+        self.conf["ncm"]["cookies"] = "MUSIC_U=secret_token"
+        await self.reload()
+        rt = self.p.runtime
+        ncm = rt.parsers["ncm"]
+
+        # 含 userinfo 的伪造链接不会被路由匹配，也不会通过主机校验。
+        self.assertIsNone(rt.find("http://music.126.net@127.0.0.1:8080/secret.mp3"))
+        for bad_url in (
+            "http://music.126.net@127.0.0.1:8080/secret.mp3",
+            "https://music.126.net.evil.com/a.mp3",
+            "http://127.0.0.1/a.mp3",
+            "file:///etc/passwd",
+            "https://m7.music.126.net:8080/a.mp3",
+        ):
+            with self.assertRaises(ParseException):
+                validate_ncm_url(bad_url, allowed_suffixes=("music.126.net",))
+
+        # self.headers / _media_headers 绝不携带 Cookie；仅 https://music.163.com 接口带 Cookie。
+        self.assertNotIn("cookie", ncm.headers)
+        self.assertNotIn("Cookie", ncm.headers)
+        self.assertNotIn("Cookie", ncm._media_headers())
+        self.assertEqual(
+            ncm._auth_headers("https://music.163.com/api/song/detail/?id=1")["Cookie"],
+            "MUSIC_U=secret_token",
+        )
+        with self.assertRaises(ParseException):
+            ncm._auth_headers("https://m7.music.126.net/a.mp3")
+        with self.assertRaises(ParseException):
+            ncm._auth_headers("http://music.163.com/api/song/detail/?id=1")
+
+        # 重定向到非网易云主机时必须被拦截。
+        class RedirectResp:
+            status = 302
+            headers = {"Location": "http://127.0.0.1:8080/internal"}
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                return False
+
+        with (
+            patch(
+                "parser_under_test.core.parsers.ncm._ensure_public_dns",
+                AsyncMock(return_value=None),
+            ),
+            patch.object(ncm.session, "get", return_value=RedirectResp()),
+        ):
+            with self.assertRaises(ParseException):
+                await ncm._resolve_safe_media_url(
+                    "https://m7.music.126.net/test.mp3",
+                    initial_allowed_suffixes=("music.126.net",),
+                    redirect_allowed_suffixes=("music.126.net",),
+                )
 
 
 if __name__ == "__main__":

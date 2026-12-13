@@ -66,12 +66,14 @@ class General(PluginConfigBase):
         description="用于缓存清理计划和需要时区的日期处理。",
         json_schema_extra=ui("时区", placeholder="Asia/Shanghai"),
     )
-    adapter_mode: Literal["napcat", "qq_official", "basic"] = Field(
-        default="napcat",
-        description="选择当前消息适配器。napcat：NapCat；qq_official：QQ 官方；basic：基础文本图片模式。",
+    adapter_mode: Literal[
+        "auto", "napcat", "qq_official", "telegram", "weixin_clawbot", "basic"
+    ] = Field(
+        default="auto",
+        description="选择当前消息适配器。auto：按会话自动识别；napcat：NapCat / SnowLuma / OneBot；qq_official：QQ 官方；telegram：Telegram；weixin_clawbot：微信 ClawBot；basic：基础文本图片模式。",
         json_schema_extra=ui(
             "消息适配器",
-            hint="NapCat 支持合并转发；QQ 官方支持官方媒体结构；基础模式仅发送文本、图片和来源链接。",
+            hint="推荐使用“自动识别”，同时兼容 NapCat/SnowLuma 及 MaiBot 内置的 QQ 官方、Telegram、微信 ClawBot 适配器。",
         ),
     )
     enable_plugin_api: bool = Field(
@@ -162,8 +164,27 @@ class General(PluginConfigBase):
     )
     show_download_fail_tip: bool = Field(
         default=True,
-        description="媒体下载或发送失败时在聊天中显示中文提示。",
-        json_schema_extra=ui("显示下载失败提示"),
+        description="媒体下载失败、超过大小/时长限制或当前适配器不支持该媒体类型时，是否在聊天中发送提示消息。",
+        json_schema_extra=ui(
+            "媒体获取失败时发送提示",
+            hint="关闭后，单个媒体下载/转码/超限失败时不再发送报错文本，静默跳过。",
+        ),
+    )
+    show_parse_fail_tip: bool = Field(
+        default=True,
+        description="链接解析本身失败（如链接失效、风控或网络错误）时，是否在聊天中发送失败提示。",
+        json_schema_extra=ui(
+            "链接解析失败时发送提示",
+            hint="关闭后，自动解析链接失败时不再向聊天发送报错信息。",
+        ),
+    )
+    auto_compress_video: bool = Field(
+        default=True,
+        description="当视频超过内联传输上限且适配器不支持流式上传时，自动尝试使用 ffmpeg 压缩后再发送。",
+        json_schema_extra=ui(
+            "大视频自动压缩兜底",
+            hint="NapCat 优先使用分片流式上传无损发送；QQ 官方或其他不支持流式上传的适配器在视频偏大时可自动压缩。",
+        ),
     )
     send_timeout: int = Field(
         default=300,
